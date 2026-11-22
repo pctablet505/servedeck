@@ -250,7 +250,7 @@ def test_real_models_toml_loads():
     reg = models.load(REPO_ROOT / "models.toml")
     assert set(reg.models) == {
         "qwen27b", "flashnext", "flashnext-batch", "fp4local", "glm53", "lfm2", "ornith",
-        "nemotron-abl",
+        "nemotron-abl", "kb-emb-qwen3-8b", "kb-rr-qwen3-4b",
     }
     assert reg.gpu.total_mib == 97887
     assert reg.gpu.margin_mib == 1024
@@ -279,6 +279,18 @@ def test_nemotron_abl_entry_parses_tools_and_reasoning_on_a_build_that_knows_the
     assert m.reasoning is not None and m.reasoning.parser == "nemotron_v3"
     assert m.env["VLLM_USE_DEEP_GEMM"] == "0" and m.env["VLLM_MOE_USE_DEEP_GEMM"] == "0"
     assert m.port not in {r.port for k, r in models.load(REPO_ROOT / "models.toml").models.items() if k != "nemotron-abl"}
+
+
+def test_the_kb_reranker_chat_template_is_a_file_this_repo_keeps():
+    """The reranker's --chat-template names config/qwen3_reranker.jinja in the control plane's checkout: servedeck.service
+    runs from ~/Projects/servedeck and reads that checkout's models.toml, so the file must ship in the same commit. It is
+    vLLM v0.32.0's examples/pooling/score/template/qwen3_reranker.jinja, byte for byte."""
+    import hashlib
+
+    flags = models.load(REPO_ROOT / "models.toml").models["kb-rr-qwen3-4b"].flags
+    assert flags[flags.index("--chat-template") + 1] == "/home/pctablet505/Projects/servedeck/config/qwen3_reranker.jinja"
+    assert hashlib.sha256((REPO_ROOT / "config" / "qwen3_reranker.jinja").read_bytes()).hexdigest() == (
+        "e1ee98e69aab7b2da366edf1c50efcef37e34b4a0c50fb816336213e68d9047a")
 
 
 # --------------------------------------------------------------------------- #

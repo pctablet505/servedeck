@@ -49,6 +49,10 @@ KNOWN_ARCHS: dict[str, str] = {
     # armin1/Nemotron-3.5-Super-VL-120B-A12B-NVFP4-abliterated config.json (2026-10-24); stock032 build,
     # which is the first with this architecture registered. Own label for the same 1:1 reason.
     "NemotronH_Omni_Reasoning_V3": "nemotron",
+    # Qwen/Qwen3-Embedding-8B and Qwen/Qwen3-Reranker-4B config.json (2026-11-21),
+    # the knowledge base's pooling pair; served from the stock032 build with
+    # --runner pooling. Its own label: the map must stay 1:1.
+    "Qwen3ForCausalLM": "qwen3",
 }
 
 def arch_backends() -> dict[str, str]:
