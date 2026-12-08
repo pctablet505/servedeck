@@ -269,7 +269,9 @@ def test_start_on_the_serving_model_is_refused_and_restart_relaunches(tmp_path) 
     reg = _registry(tmp_path)
     settings = Settings(listen_host="127.0.0.1", listen_port=8099, models_path=tmp_path / "models.toml",
                         state_dir=tmp_path / "state", unit_prefix="sd-test-")
-    app = _app.create_app(settings, registry=reg, control=Ctl(), reconcile=False, poll=False)
+    app = _app.create_app(
+        settings, registry=reg, control=Ctl(), reconcile=False, poll=False, allow_test_host=True
+    )
     orig = _app._main_holder
     _app._main_holder = lambda rt, live: "a"
     try:
@@ -325,7 +327,9 @@ def test_a_second_apply_while_one_is_in_flight_is_refused(tmp_path) -> None:
     reg = _registry(tmp_path)
     settings = Settings(listen_host="127.0.0.1", listen_port=8099, models_path=tmp_path / "models.toml",
                         state_dir=tmp_path / "state", unit_prefix="sd-test-")
-    app = _app.create_app(settings, registry=reg, control=Ctl(), reconcile=False, poll=False)
+    app = _app.create_app(
+        settings, registry=reg, control=Ctl(), reconcile=False, poll=False, allow_test_host=True
+    )
     orig = _app._main_holder
     _app._main_holder = lambda rt, live: "a"
     try:
@@ -368,7 +372,9 @@ def test_a_launch_above_the_pinned_context_is_refused(tmp_path) -> None:
     reg = _registry(tmp_path)  # model "a" pins ctx = 4096
     settings = Settings(listen_host="127.0.0.1", listen_port=8099, models_path=tmp_path / "models.toml",
                         state_dir=tmp_path / "state", unit_prefix="sd-test-")
-    app = _app.create_app(settings, registry=reg, control=Ctl(), reconcile=False, poll=False)
+    app = _app.create_app(
+        settings, registry=reg, control=Ctl(), reconcile=False, poll=False, allow_test_host=True
+    )
     with TestClient(app) as c:
         r = c.post("/api/server/start", json={"repo_id": "org/A", "ctx": 8192})
         assert r.status_code == 409

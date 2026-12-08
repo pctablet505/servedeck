@@ -87,7 +87,12 @@ HttpGet = Callable[[str, float], httpx.Response]
 
 
 def _default_get(url: str, timeout: float) -> httpx.Response:
-    return httpx.get(url, timeout=timeout)
+    headers: dict[str, str] = {}
+    if is_local_ref(url):
+        tok = _settings.get().api_token
+        if tok is not None:
+            headers["Authorization"] = f"Bearer {tok.decode('ascii')}"
+    return httpx.get(url, headers=headers, timeout=timeout)
 
 
 def _fetch_model_ids(url: str, timeout: float, http_get: HttpGet | None) -> list[str]:

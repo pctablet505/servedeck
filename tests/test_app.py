@@ -205,7 +205,12 @@ def runtime(settings, registry, control):
 @pytest.fixture
 def client(settings, registry, control):
     app = _app.create_app(
-        settings, registry=registry, control=control, reconcile=False, poll=False
+        settings,
+        registry=registry,
+        control=control,
+        reconcile=False,
+        poll=False,
+        allow_test_host=True,
     )
     with TestClient(app) as test_client:
         test_client.rt = app.state.rt  # type: ignore[attr-defined]
@@ -412,7 +417,14 @@ def test_a_model_whose_native_ctx_is_unreadable_is_refused_before_launch(
     path = tmp_path / "native.toml"
     path.write_text(TOML.replace("ctx = 32768", 'ctx = "native"', 1))
     registry = _models.load(path)
-    app = _app.create_app(settings, registry=registry, control=control, reconcile=False, poll=False)
+    app = _app.create_app(
+        settings,
+        registry=registry,
+        control=control,
+        reconcile=False,
+        poll=False,
+        allow_test_host=True,
+    )
     with TestClient(app) as test_client:
         response = test_client.post("/api/models/big/start")
     assert response.status_code == 409
@@ -980,7 +992,12 @@ def test_state_still_renders_when_nvidia_smi_reports_no_devices(
     monkeypatch.setattr(_app._gpu, "free_mib", lambda: None)
 
     app = _app.create_app(
-        settings, registry=registry, control=control, reconcile=False, poll=False
+        settings,
+        registry=registry,
+        control=control,
+        reconcile=False,
+        poll=False,
+        allow_test_host=True,
     )
     with TestClient(app) as test_client:
         response = test_client.get("/api/state")
@@ -1002,7 +1019,12 @@ def test_a_dead_card_never_becomes_a_zero(settings, registry, control, monkeypat
     monkeypatch.setattr(_app._gpu, "total_mib", lambda: None)
     monkeypatch.setattr(_app._gpu, "free_mib", lambda: None)
     app = _app.create_app(
-        settings, registry=registry, control=control, reconcile=False, poll=False
+        settings,
+        registry=registry,
+        control=control,
+        reconcile=False,
+        poll=False,
+        allow_test_host=True,
     )
     with TestClient(app) as test_client:
         state = test_client.get("/api/state").json()
@@ -1535,8 +1557,14 @@ def test_a_cross_origin_write_to_the_control_api_is_refused(settings, registry) 
     tab (2026-09-18 audit gap)."""
     from fastapi.testclient import TestClient
 
-    app = _app.create_app(settings, registry=registry, control=FakeControl(),
-                          reconcile=False, poll=False)
+    app = _app.create_app(
+        settings,
+        registry=registry,
+        control=FakeControl(),
+        reconcile=False,
+        poll=False,
+        allow_test_host=True,
+    )
     key = next(iter(registry.models))
     with TestClient(app) as c:
         evil = c.post(f"/api/models/{key}/stop", headers={"Origin": "https://evil.example"})
