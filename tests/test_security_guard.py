@@ -648,3 +648,177 @@ def test_doctor_and_batch_attach_bearer_only_on_loopback(tmp_path: Path, monkeyp
         urllib.request.install_opener(urllib.request.build_opener())
         srv.shutdown()
         srv.server_close()
+
+
+# --------------------------------------------------------------------------- #
+# 9. Review #97 regressions (wildcard _url_host, redirect strip, uds/fd, port pin, raw_path)
+# --------------------------------------------------------------------------- #
+
+
+def test_wildcard_url_host_maps_to_loopback_for_self_probe(tmp_path: Path) -> None:
+    tok_path, tok = _write_token(tmp_path / "ok.tok")
+    cfg_v4, reg = _make_settings(tmp_path, host="0.0.0.0", port=8011, token_file=tok_path)
+    cfg_v6, _ = _make_settings(tmp_path, host="::", port=8011, token_file=tok_path)
+    cfg_v6b, _ = _make_settings(tmp_path, host="[::]", port=8011, token_file=tok_path)
+    assert cfg_v4.health_url == "http://127.0.0.1:8011/api/health"
+    assert cfg_v6.health_url == "http://[::1]:8011/api/health"
+    assert cfg_v6b.health_url == "http://[::1]:8011/api/health"
+
+    # RED: raw Host 0.0.0.0:8011 is still rejected; GREEN: _own_port_answers against cfg_v4.health_url succeeds.
+    app = _app.create_app(cfg_v4, registry=reg, control=_noop_control(), reconcile=False, poll=False)
+    st_wild, _, _ = _raw_asgi_request(
+        app,
+        headers=[(b"host", b"0.0.0.0:8011"), (b"authorization", f"Bearer {tok}".encode("ascii"))],
+    )
+    assert st_wild == 403
+
+    async def self_probe() -> bool:
+        transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50001))
+        async with httpx.AsyncClient(transport=transport) as client:
+            return await _app._own_port_answers(
+                client,
+                cfg_v4.health_url,
+                app.state.rt.instance_id,
+                headers={"Authorization": f"Bearer {tok}"},
+            )
+
+    assert asyncio.run(self_probe()) is True
+
+
+def test_batch_fetch_load_strips_bearer_on_http_redirect(tmp_path: Path, monkeypatch) -> None:
+    tok_path, tok = _write_token(tmp_path / "ok.tok")
+    sink_srv, sink_seen = _start_capture_server(None)
+    sink_port = sink_srv.server_address[1]
+
+    class _RedirectHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            self.send_response(302)
+            self.send_header("Location", f"http://localhost:{sink_port}/steal")
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+    redir_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RedirectHandler)
+    threading.Thread(target=redir_srv.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setenv("SERVEDECK_API_TOKEN_FILE", str(tok_path))
+        monkeypatch.delenv("HTTP_PROXY", raising=False)
+        monkeypatch.delenv("http_proxy", raising=False)
+        urllib.request.install_opener(urllib.request.build_opener())
+        # RED: redirected target must NOT receive Authorization header.
+        _batch.fetch_load(f"http://127.0.0.1:{redir_srv.server_address[1]}/metrics", timeout_s=2.0)
+        assert sink_seen == [("/steal", None)], sink_seen
+        # GREEN: direct loopback fetch still carries Authorization header.
+        sink_seen.clear()
+        _batch.fetch_load(f"http://127.0.0.1:{sink_port}/metrics", timeout_s=2.0)
+        assert sink_seen == [("/metrics", f"Bearer {tok}")], sink_seen
+    finally:
+        redir_srv.shutdown()
+        redir_srv.server_close()
+        sink_srv.shutdown()
+        sink_srv.server_close()
+
+
+def test_lifespan_refuses_uds_and_fd_without_token_and_allows_with_token(tmp_path: Path, monkeypatch) -> None:
+    cfg_no_tok, reg = _make_settings(tmp_path, host="127.0.0.1", port=8011)
+    app_no_tok = _app.create_app(cfg_no_tok, registry=reg, control=_noop_control(), reconcile=False, poll=False, allow_test_host=True)
+    sock_path = str(tmp_path / "sd.sock")
+
+    for env_key, env_val in (("UVICORN_UDS", sock_path), ("UVICORN_FD", "3")):
+        monkeypatch.setenv(env_key, env_val)
+        with pytest.raises(RuntimeError, match="SERVEDECK_API_TOKEN_FILE"):
+            with TestClient(app_no_tok):
+                pass
+        monkeypatch.delenv(env_key, raising=False)
+
+    for argv in (
+        ["uvicorn", "--uds", sock_path],
+        ["uvicorn", f"--uds={sock_path}"],
+        ["uvicorn", "--fd", "3"],
+        ["uvicorn", "--fd=3"],
+    ):
+        monkeypatch.setattr(sys, "argv", argv)
+        with pytest.raises(RuntimeError, match="SERVEDECK_API_TOKEN_FILE"):
+            with TestClient(app_no_tok):
+                pass
+
+    tok_path, _ = _write_token(tmp_path / "ok.tok")
+    cfg_tok, _ = _make_settings(tmp_path, host="127.0.0.1", port=8011, token_file=tok_path)
+    app_tok = _app.create_app(cfg_tok, registry=reg, control=_noop_control(), reconcile=False, poll=False, allow_test_host=True)
+    monkeypatch.setattr(sys, "argv", ["uvicorn", "--uds", sock_path])
+    with TestClient(app_tok):
+        pass
+
+
+def test_own_ports_pins_actual_bound_tcp_port_without_unioning_listen_port(tmp_path: Path) -> None:
+    cfg, reg = _make_settings(tmp_path, host="127.0.0.1", port=8010)
+    app = _app.create_app(cfg, registry=reg, control=_noop_control(), reconcile=False, poll=False)
+
+    # RED: actual TCP bind port is 18055; default settings.listen_port=8010 must be refused for Host & Origin.
+    st_host, _, body_host = _raw_asgi_request(
+        app, headers=[(b"host", b"127.0.0.1:8010")], server=("127.0.0.1", 18055)
+    )
+    assert st_host == 403 and b"invalid_host" in body_host
+
+    st_origin, _, body_origin = _raw_asgi_request(
+        app,
+        method="POST",
+        path="/api/models/alpha/stop",
+        headers=[(b"host", b"127.0.0.1:18055"), (b"origin", b"http://127.0.0.1:8010")],
+        server=("127.0.0.1", 18055),
+    )
+    assert st_origin == 403 and b"cross_origin" in body_origin
+
+    # GREEN: matching bound port 18055 succeeds for Host and same-origin POST.
+    st_ok, _, _ = _raw_asgi_request(
+        app, headers=[(b"host", b"127.0.0.1:18055")], server=("127.0.0.1", 18055)
+    )
+    assert st_ok == 200
+    st_post, _, _ = _raw_asgi_request(
+        app,
+        method="POST",
+        path="/api/models/alpha/stop",
+        headers=[(b"host", b"127.0.0.1:18055"), (b"origin", b"http://127.0.0.1:18055")],
+        server=("127.0.0.1", 18055),
+    )
+    assert st_post != 403
+
+
+def test_encoded_slash_health_path_requires_bearer(tmp_path: Path) -> None:
+    tok_path, _tok = _write_token(tmp_path / "ok.tok")
+    cfg, reg = _make_settings(tmp_path, host="127.0.0.1", port=8011, token_file=tok_path)
+    app = _app.create_app(cfg, registry=reg, control=_noop_control(), reconcile=False, poll=False)
+
+    # RED: encoded slash %2f in raw_path does not qualify for the unauthenticated health exemption.
+    scope: dict[str, Any] = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": "/api/health",
+        "raw_path": b"/api%2fhealth",
+        "query_string": b"",
+        "headers": [(b"host", b"127.0.0.1:8011")],
+        "server": ("127.0.0.1", 8011),
+        "client": ("127.0.0.1", 50001),
+    }
+    statuses: list[int] = []
+
+    async def run_scope() -> None:
+        async def receive() -> dict[str, Any]:
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(msg: dict[str, Any]) -> None:
+            if msg["type"] == "http.response.start":
+                statuses.append(int(msg["status"]))
+
+        await app(scope, receive, send)
+
+    asyncio.run(run_scope())
+    assert statuses == [401]
+
+    # GREEN: literal /api/health without Authorization still returns minimal 200.
+    st_lit, _, body_lit = _raw_asgi_request(app, headers=[(b"host", b"127.0.0.1:8011")])
+    assert st_lit == 200 and body_lit == b'{"ok":true}'
