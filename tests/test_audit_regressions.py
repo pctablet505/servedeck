@@ -767,7 +767,9 @@ flags = ["--max-num-seqs", "64"]
     monkeypatch.setattr(_lp._gpu, "gpu_alive", lambda: True)
     monkeypatch.setattr(_control, "_cgroup_pids", lambda unit, **k: [100, 200])
 
-    app = _app.create_app(s, registry=reg, control=ctl, reconcile=False, poll=False)
+    app = _app.create_app(
+        s, registry=reg, control=ctl, reconcile=False, poll=False, allow_test_host=True
+    )
     with TestClient(app) as c:
         # BUG-10: launching flashnext-batch by key when repo_id is shared with flashnext
         r = c.post("/api/server/start", json={"key": "flashnext-batch", "repo_id": "mazinb/Shared", "util": 0.96, "ctx": 262144})
@@ -906,7 +908,15 @@ def test_bug16_app_lifespan_starts_and_stops_telemetry_and_xid_watcher(tmp_path,
     monkeypatch.setattr(_telemetry_mod, "Sampler", _FakeSampler)
     monkeypatch.setattr(_xid_watch, "XidWatcher", _FakeWatcher)
 
-    app = _app.create_app(s, registry=reg, control=_Ctl(), reconcile=False, poll=False, telemetry=True)
+    app = _app.create_app(
+        s,
+        registry=reg,
+        control=_Ctl(),
+        reconcile=False,
+        poll=False,
+        telemetry=True,
+        allow_test_host=True,
+    )
     with TestClient(app):
         assert f"sampler:init:{state_dir}" in events
         assert "sampler:start" in events

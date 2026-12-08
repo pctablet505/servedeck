@@ -167,18 +167,31 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------- #
 
 
+class _UnauthorizedError(Exception):
+    """The dashboard rejected our request with HTTP 401."""
+
+
+def _auth_headers() -> dict[str, str]:
+    tok = _settings.get().api_token
+    return {"Authorization": f"Bearer {tok.decode('ascii')}"} if tok else {}
+
+
 def _base_url(args: argparse.Namespace) -> str:
     return (args.url or _settings.get().base_url).rstrip("/")
 
 
 def _get_json(base: str, path: str) -> Any | None:
-    """GET, or None if the dashboard is not answering. Never raises: "is it
-    up" and "what did it say" are the same call, and a traceback here would
-    read as a bug in servedeck rather than as a server that is down."""
+    """GET, or None if the dashboard is not answering. Raises
+    :class:`_UnauthorizedError` on HTTP 401 so callers report an auth failure
+    instead of misreporting the dashboard as stopped or falling back locally."""
     try:
-        response = httpx.get(f"{base}{path}", timeout=_QUICK_TIMEOUT)
+        response = httpx.get(f"{base}{path}", headers=_auth_headers(), timeout=_QUICK_TIMEOUT)
     except httpx.HTTPError:
         return None
+    if response.status_code == 401:
+        raise _UnauthorizedError(
+            f"error: 401 unauthorized at {base}{path} (check SERVEDECK_API_TOKEN_FILE)"
+        )
     if response.status_code != 200:
         return None
     try:
@@ -213,7 +226,11 @@ def _fmt_num(value: Any, suffix: str = "") -> str:
 
 def _cmd_status(args: argparse.Namespace) -> int:
     base = _base_url(args)
-    state = _get_json(base, "/api/state")
+    try:
+        state = _get_json(base, "/api/state")
+    except _UnauthorizedError as exc:
+        print(exc, file=sys.stderr)
+        return 1
     if state is None:
         print(f"dashboard not running at {base}", file=sys.stderr)
         print("start it with: systemctl --user start servedeck", file=sys.stderr)
@@ -275,9 +292,14 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 def _cmd_log(args: argparse.Namespace) -> int:
     base = _base_url(args)
-    payload = _get_json(base, f"/api/log/{args.key}?lines={args.lines}")
+    try:
+        payload = _get_json(base, f"/api/log/{args.key}?lines={args.lines}")
+        up = _dashboard_up(base) if payload is None else True
+    except _UnauthorizedError as exc:
+        print(exc, file=sys.stderr)
+        return 1
     if payload is None:
-        if _dashboard_up(base):
+        if up:
             print(f"error: no model {args.key!r} in the registry", file=sys.stderr)
             return 1
         # journalctl is right here; there is no reason to need a web server to
@@ -326,8 +348,14 @@ def _drive_via_dashboard(base: str, action: str, key: str, timeout_s: float) -> 
     read_timeout = max(5.0, float(timeout_s)) if timeout_s and timeout_s > 0 else None
     stream_timeout = httpx.Timeout(connect=2.0, read=read_timeout, write=10.0, pool=10.0)
     try:
-        with httpx.Client(timeout=stream_timeout) as client:
+        with httpx.Client(timeout=stream_timeout, headers=_auth_headers()) as client:
             with client.stream("GET", f"{base}/api/events") as stream:
+                if stream.status_code == 401:
+                    print(
+                        f"error: 401 unauthorized at {base}/api/events (check SERVEDECK_API_TOKEN_FILE)",
+                        file=sys.stderr,
+                    )
+                    return 1
                 if stream.status_code != 200:
                     print(f"error: /api/events answered {stream.status_code}", file=sys.stderr)
                     return 1
@@ -335,6 +363,12 @@ def _drive_via_dashboard(base: str, action: str, key: str, timeout_s: float) -> 
                     response = client.post(f"{base}{path}", timeout=_QUICK_TIMEOUT)
                 except httpx.HTTPError as exc:
                     print(f"error: {exc}", file=sys.stderr)
+                    return 1
+                if response.status_code == 401:
+                    print(
+                        f"error: 401 unauthorized at {base}{path} (check SERVEDECK_API_TOKEN_FILE)",
+                        file=sys.stderr,
+                    )
                     return 1
                 if response.status_code != 202:
                     body = _error_of(response)
@@ -470,18 +504,36 @@ def _drive_directly(action: str, key: str, timeout_s: float) -> int:
 
 def _cmd_control(args: argparse.Namespace) -> int:
     base = _base_url(args)
-    if _dashboard_up(base):
+    try:
+        up = _dashboard_up(base)
+    except _UnauthorizedError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    if up:
         return _drive_via_dashboard(base, args.command, args.key, args.timeout)
     return _drive_directly(args.command, args.key, args.timeout)
 
 
 def _cmd_adopt(args: argparse.Namespace) -> int:
     base = _base_url(args)
-    if _dashboard_up(base):
+    try:
+        up = _dashboard_up(base)
+    except _UnauthorizedError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    if up:
         try:
-            response = httpx.post(f"{base}/api/adopt", timeout=_QUICK_TIMEOUT)
+            response = httpx.post(
+                f"{base}/api/adopt", headers=_auth_headers(), timeout=_QUICK_TIMEOUT
+            )
         except httpx.HTTPError as exc:
             print(f"error: {exc}", file=sys.stderr)
+            return 1
+        if response.status_code == 401:
+            print(
+                f"error: 401 unauthorized at {base}/api/adopt (check SERVEDECK_API_TOKEN_FILE)",
+                file=sys.stderr,
+            )
             return 1
         print(f"adopt: {'accepted' if response.status_code == 202 else _error_of(response)}")
         return 0 if response.status_code == 202 else 1
@@ -552,7 +604,7 @@ def _cmd_smoke(
     failures = 0
 
     print(f"smoke {name} via {url}")
-    with httpx.Client(transport=transport, timeout=args.timeout) as client:
+    with httpx.Client(transport=transport, timeout=args.timeout, headers=_auth_headers()) as client:
         try:
             plain = client.post(
                 url,

@@ -24,17 +24,26 @@ file on import.
 
 from __future__ import annotations
 
+import errno
 import os
-from dataclasses import dataclass
+import stat
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
 __all__ = [
     "Settings",
+    "SettingsError",
     "PACKAGE_DIR",
     "PROJECT_ROOT",
     "UNIT_PREFIXES",
     "DEFAULT_UNIT_PREFIX",
+    "LOOPBACK_HOSTS",
+    "LOOPBACK_PEER_IPS",
+    "MIN_API_TOKEN_BYTES",
+    "MAX_API_TOKEN_BYTES",
+    "is_loopback_host",
+    "read_api_token_file",
     "get",
     "reset",
     "load",
@@ -60,9 +69,79 @@ DEFAULT_LISTEN_HOST = "127.0.0.1"
 #: one URL every client is configured with (REDESIGN decision 3).
 DEFAULT_LISTEN_PORT = 8010
 
+LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+LOOPBACK_PEER_IPS: frozenset[str] = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1"})
+MIN_API_TOKEN_BYTES = 32
+MAX_API_TOKEN_BYTES = 4096
+_MAX_TOKEN_FILE_READ = MAX_API_TOKEN_BYTES + 64
+
 
 class SettingsError(Exception):
     """An environment variable names something servedeck will not accept."""
+
+
+def is_loopback_host(host: str) -> bool:
+    """Return True iff ``host`` names this machine's loopback interface."""
+    h = host.strip()
+    if h.startswith("[") and h.endswith("]"):
+        return h[1:-1].lower() == "::1"
+    return h.lower() in LOOPBACK_HOSTS
+
+
+def read_api_token_file(raw_path: str | Path) -> bytes:
+    """Read and validate the shared Bearer token file atomically (no symlink
+    follow, regular file owned by current euid, no group/other mode bits, and
+    32..4096 printable non-whitespace ASCII bytes). Never includes file contents
+    in raised errors."""
+    path = Path(raw_path).expanduser()
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise SettingsError(f"SERVEDECK_API_TOKEN_FILE={path} must not be a symlink") from exc
+        raise SettingsError(
+            f"SERVEDECK_API_TOKEN_FILE={path} could not be opened: {exc.strerror or exc}"
+        ) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SettingsError(f"SERVEDECK_API_TOKEN_FILE={path} must be a regular file")
+        euid = os.geteuid()
+        if st.st_uid != euid:
+            raise SettingsError(
+                f"SERVEDECK_API_TOKEN_FILE={path} must be owned by uid {euid} (got {st.st_uid})"
+            )
+        if (st.st_mode & 0o077) != 0:
+            raise SettingsError(
+                f"SERVEDECK_API_TOKEN_FILE={path} mode {stat.S_IMODE(st.st_mode):04o} "
+                "must not grant group or other permissions (use 0600)"
+            )
+        chunks: list[bytes] = []
+        total = 0
+        while total <= _MAX_TOKEN_FILE_READ:
+            chunk = os.read(fd, _MAX_TOKEN_FILE_READ + 1 - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > _MAX_TOKEN_FILE_READ:
+            raise SettingsError(
+                f"SERVEDECK_API_TOKEN_FILE={path} exceeds maximum size of {MAX_API_TOKEN_BYTES} bytes"
+            )
+    finally:
+        os.close(fd)
+    token = b"".join(chunks).strip()
+    if len(token) < MIN_API_TOKEN_BYTES or len(token) > MAX_API_TOKEN_BYTES:
+        raise SettingsError(
+            f"SERVEDECK_API_TOKEN_FILE={path} must contain {MIN_API_TOKEN_BYTES}.."
+            f"{MAX_API_TOKEN_BYTES} bytes (got {len(token)})"
+        )
+    if any(b < 0x21 or b > 0x7E for b in token):
+        raise SettingsError(
+            f"SERVEDECK_API_TOKEN_FILE={path} must contain only printable non-whitespace ASCII bytes"
+        )
+    return token
 
 
 @dataclass(frozen=True)
@@ -82,6 +161,10 @@ class Settings:
     #: every unit name and the list-units glob — one value, so discovery and
     #: action can never disagree about which units are ours.
     unit_prefix: str
+    #: Optional mode-0600 file supplying the HTTP Bearer API token.
+    api_token_file: Path | None = None
+    #: Loaded Bearer token bytes; omitted from repr() so secrets stay out of logs.
+    api_token: bytes | None = field(default=None, repr=False)
 
     @property
     def _url_host(self) -> str:
@@ -152,7 +235,20 @@ def load(environ: dict[str, str] | None = None) -> Settings:
         )
 
     port = _env_int("SERVEDECK_PORT", DEFAULT_LISTEN_PORT, env)
-    host = env.get("SERVEDECK_HOST") or DEFAULT_LISTEN_HOST
+    host = (env.get("SERVEDECK_HOST") or DEFAULT_LISTEN_HOST).strip() or DEFAULT_LISTEN_HOST
+
+    token_raw = (env.get("SERVEDECK_API_TOKEN_FILE") or "").strip()
+    api_token_file: Path | None = None
+    api_token: bytes | None = None
+    if token_raw:
+        api_token = read_api_token_file(token_raw)
+        api_token_file = Path(token_raw).expanduser().resolve()
+
+    if not is_loopback_host(host) and api_token is None:
+        raise SettingsError(
+            f"Refusing non-loopback SERVEDECK_HOST={host!r} without "
+            "SERVEDECK_API_TOKEN_FILE (mode 0600, >=32 bytes)."
+        )
 
     return Settings(
         listen_host=host,
@@ -160,6 +256,8 @@ def load(environ: dict[str, str] | None = None) -> Settings:
         models_path=models_path.expanduser(),
         state_dir=state_dir.expanduser(),
         unit_prefix=prefix,
+        api_token_file=api_token_file,
+        api_token=api_token,
     )
 
 
