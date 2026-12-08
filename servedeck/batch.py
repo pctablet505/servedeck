@@ -109,13 +109,12 @@ def read_load(text: str) -> Load:
 def fetch_load(url: str = DEFAULT_METRICS_URL, timeout_s: float = 5.0) -> Load | None:
     """GET ``url`` and parse it; None if the engine cannot be read."""
     try:
-        headers: dict[str, str] = {}
+        req = urllib.request.Request(url)
         token_raw = (os.environ.get("SERVEDECK_API_TOKEN_FILE") or "").strip()
         host = urllib.parse.urlsplit(url).hostname
         if token_raw and host is not None and _settings.is_loopback_host(host):
             tok = _settings.read_api_token_file(token_raw)
-            headers["Authorization"] = f"Bearer {tok.decode('ascii')}"
-        req = urllib.request.Request(url, headers=headers)
+            req.add_unredirected_header("Authorization", f"Bearer {tok.decode('ascii')}")
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             return read_load(resp.read().decode("utf-8", "replace"))
     except (OSError, ValueError, _settings.SettingsError):

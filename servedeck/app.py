@@ -1004,11 +1004,28 @@ def _cli_host_args(argv: Sequence[str]) -> list[str]:
     return hosts
 
 
+def _cli_has_flag(argv: Sequence[str], names: frozenset[str]) -> bool:
+    for arg in argv:
+        if arg == "--":
+            break
+        if arg in names or any(arg.startswith(f"{name}=") for name in names):
+            return True
+    return False
+
+
 def _assert_bind_allowed(settings: _settings.Settings) -> None:
-    """Layer-2 guard: refuse ASGI lifespan startup on any non-loopback bind
-    unless ``SERVEDECK_API_TOKEN_FILE`` is loaded."""
+    """Layer-2 guard: refuse ASGI lifespan startup on any non-loopback, Unix
+    socket, or pre-bound fd bind unless ``SERVEDECK_API_TOKEN_FILE`` is loaded."""
     if settings.api_token is not None:
         return
+    if (
+        os.environ.get("UVICORN_UDS", "").strip()
+        or os.environ.get("UVICORN_FD", "").strip()
+        or _cli_has_flag(sys.argv[1:], frozenset({"--uds", "--fd"}))
+    ):
+        raise RuntimeError(
+            "servedeck: --uds/--fd bind requires SERVEDECK_API_TOKEN_FILE (mode 0600)"
+        )
     candidates: list[str] = [settings.listen_host]
     uvicorn_host = os.environ.get("UVICORN_HOST", "").strip()
     if uvicorn_host:
@@ -1053,17 +1070,17 @@ def _allowed_hostnames(settings: _settings.Settings, *, allow_test_host: bool) -
 
 
 def _own_ports(request: Request, settings: _settings.Settings, *, allow_test_host: bool) -> set[int]:
-    ports = {settings.listen_port}
     server = request.scope.get("server")
     if isinstance(server, (tuple, list)) and len(server) >= 2:
         bind_host, bind_port = server[0], server[1]
         if (
             isinstance(bind_port, int)
-            and bind_port > 0
+            and not isinstance(bind_port, bool)
+            and 1 <= bind_port <= 65535
             and not (allow_test_host and bind_host == "testserver")
         ):
-            ports.add(bind_port)
-    return ports
+            return {bind_port}
+    return {settings.listen_port}
 
 
 def _host_header_allowed(
@@ -1181,8 +1198,11 @@ def _make_security_guard(rt: Runtime, *, allow_test_host: bool) -> Callable[[Req
             peer_is_loopback = peer_norm is not None and peer_norm in loopback_peers
             path = request.url.path
             method = request.method.upper()
-            if method in _SAFE_HEALTH_METHODS and (
-                path == "/api/health" or path in _LIVENESS_PASSTHROUGH_PATHS
+            raw_path = request.scope.get("raw_path")
+            if (
+                method in _SAFE_HEALTH_METHODS
+                and (path == "/api/health" or path in _LIVENESS_PASSTHROUGH_PATHS)
+                and raw_path in (None, b"", path.encode("ascii"))
             ):
                 if has_auth:
                     if not authed:

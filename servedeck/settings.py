@@ -168,7 +168,11 @@ class Settings:
 
     @property
     def _url_host(self) -> str:
-        host = self.listen_host
+        host = self.listen_host.strip()
+        if host == "0.0.0.0":
+            return "127.0.0.1"
+        if host.strip("[]") == "::":
+            return "[::1]"
         if ":" in host and not host.startswith("["):
             return f"[{host}]"
         return host
