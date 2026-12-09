@@ -54,10 +54,18 @@ def _configure_logging() -> None:
 
 def main(argv: list[str] | None = None) -> int:
     _configure_logging()
-    cfg = _settings.get()
     ap = argparse.ArgumentParser(prog="python -m servedeck", description="servedeck v2 server")
-    ap.add_argument("--host", default=cfg.listen_host)
-    ap.add_argument("--port", type=int, default=cfg.listen_port)
+    ap.add_argument(
+        "--host",
+        default=None,
+        help=f"bind host (default: $SERVEDECK_HOST or {_settings.DEFAULT_LISTEN_HOST})",
+    )
+    ap.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help=f"bind port (default: $SERVEDECK_PORT or {_settings.DEFAULT_LISTEN_PORT})",
+    )
     ap.add_argument("--reload", action="store_true", help="auto-reload on code changes")
     ap.add_argument(
         "--no-reconcile",
@@ -77,6 +85,31 @@ def main(argv: list[str] | None = None) -> int:
         "registry entry sets capture = true (state/captures/, bodies on disk)",
     )
     args = ap.parse_args(argv)
+    # --host/--port on the command line must reach settings immediately (before
+    # checking models.toml and for both --reload and direct uvicorn startup) so
+    # non-loopback binds and invalid SERVEDECK_API_TOKEN_FILE files fail fast
+    # with exit code 2, and so the app polls its actual listen URL.
+    prev_host = os.environ.get("SERVEDECK_HOST")
+    prev_port = os.environ.get("SERVEDECK_PORT")
+    if args.host is not None:
+        os.environ["SERVEDECK_HOST"] = args.host
+    if args.port is not None:
+        os.environ["SERVEDECK_PORT"] = str(args.port)
+    _settings.reset()
+    try:
+        cfg = _settings.get()
+    except _settings.SettingsError as exc:
+        for env_key, prev_val in (("SERVEDECK_HOST", prev_host), ("SERVEDECK_PORT", prev_port)):
+            if prev_val is None:
+                os.environ.pop(env_key, None)
+            else:
+                os.environ[env_key] = prev_val
+        _settings.reset()
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    os.environ["SERVEDECK_HOST"] = cfg.listen_host
+    os.environ["SERVEDECK_PORT"] = str(cfg.listen_port)
+
     if args.glm_capture:
         from .glm_policies import CAPTURE_ENV
 
@@ -90,14 +123,6 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
-    # --host/--port on the command line must reach the app too: it polls its own
-    # listen URL before reconciling, and a factory that read only the
-    # environment would poll :8010 while uvicorn bound something else — the
-    # reconcile would then wait out its timeout and start nothing.
-    os.environ["SERVEDECK_HOST"] = args.host
-    os.environ["SERVEDECK_PORT"] = str(args.port)
-    _settings.reset()
-
     from . import app as _app
 
     if args.reload:
@@ -109,8 +134,8 @@ def main(argv: list[str] | None = None) -> int:
         uvicorn.run(
             "servedeck.app:create_app",
             factory=True,
-            host=args.host,
-            port=args.port,
+            host=cfg.listen_host,
+            port=cfg.listen_port,
             reload=True,
             # --reload is given an import string, so there is no app instance
             # to take a hub from and the early close below cannot be installed.
@@ -124,8 +149,8 @@ def main(argv: list[str] | None = None) -> int:
     application = _app.create_app(reconcile=not args.no_reconcile, telemetry=True)
     config = uvicorn.Config(
         application,
-        host=args.host,
-        port=args.port,
+        host=cfg.listen_host,
+        port=cfg.listen_port,
         # The hard bound. Nothing below can make a stop exceed this, and the
         # unit's TimeoutStopSec=15 is comfortably above it, so systemd never
         # reaches the SIGKILL that used to end every single stop.

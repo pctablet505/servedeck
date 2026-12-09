@@ -43,14 +43,17 @@ import it. Frozen pipelines are not changed; new code adopts it.
 
 from __future__ import annotations
 
+import os
 import threading
 import time
+import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar
 
 from servedeck import parallelism
+from servedeck import settings as _settings
 from servedeck.metrics import parse_prometheus
 
 #: The servedeck gateway. ``/metrics`` there is passed through to the model in
@@ -106,9 +109,15 @@ def read_load(text: str) -> Load:
 def fetch_load(url: str = DEFAULT_METRICS_URL, timeout_s: float = 5.0) -> Load | None:
     """GET ``url`` and parse it; None if the engine cannot be read."""
     try:
-        with urllib.request.urlopen(url, timeout=timeout_s) as resp:
+        req = urllib.request.Request(url)
+        token_raw = (os.environ.get("SERVEDECK_API_TOKEN_FILE") or "").strip()
+        host = urllib.parse.urlsplit(url).hostname
+        if token_raw and host is not None and _settings.is_loopback_host(host):
+            tok = _settings.read_api_token_file(token_raw)
+            req.add_unredirected_header("Authorization", f"Bearer {tok.decode('ascii')}")
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             return read_load(resp.read().decode("utf-8", "replace"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, _settings.SettingsError):
         return None
 
 

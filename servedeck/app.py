@@ -43,15 +43,19 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hmac
 import json
 import logging
+import os
 import secrets
+import sys
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import FastAPI, Request
@@ -718,7 +722,12 @@ def _recover_desired(rt: Runtime) -> None:
         return  # one at a time; the next poll takes the next model
 
 
-async def _own_port_answers(client: httpx.AsyncClient, url: str, instance_id: str) -> bool:
+async def _own_port_answers(
+    client: httpx.AsyncClient,
+    url: str,
+    instance_id: str,
+    headers: Mapping[str, str] | None = None,
+) -> bool:
     """Is the thing answering ``url`` THIS process?
 
     Three distinct answers collapse into False, and all three mean "do not
@@ -734,7 +743,7 @@ async def _own_port_answers(client: httpx.AsyncClient, url: str, instance_id: st
     LOST the bind reconciled anyway and launched the 27B on every restart.
     """
     try:
-        response = await client.get(url, timeout=2.0)
+        response = await client.get(url, headers=headers, timeout=2.0)
     except Exception:  # noqa: BLE001 - not listening yet is the expected case
         return False
     if response.status_code != 200:
@@ -766,8 +775,15 @@ async def _reconcile_after_bind(
     """
     try:
         deadline = time.monotonic() + timeout_s
+        auth_headers = (
+            {"Authorization": f"Bearer {rt.settings.api_token.decode('ascii')}"}
+            if rt.settings.api_token is not None
+            else None
+        )
         while time.monotonic() < deadline:
-            if await _own_port_answers(rt.client, rt.settings.health_url, rt.instance_id):
+            if await _own_port_answers(
+                rt.client, rt.settings.health_url, rt.instance_id, headers=auth_headers
+            ):
                 break
             await asyncio.sleep(interval_s)
         else:
@@ -968,42 +984,288 @@ def _main_holder(rt: Runtime, live: dict[str, _routes.LiveView]) -> str | None:
 #: Methods that change something. GET/HEAD/OPTIONS are readable by anyone who
 #: can reach the port, which on loopback is the operator.
 _UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_EXTRA_STATE_PATHS = frozenset({"/tokenize", "/detokenize", "/metrics"})
+_LIVENESS_PASSTHROUGH_PATHS = frozenset({"/health", "/ping"})
+_SAFE_HEALTH_METHODS = frozenset({"GET", "HEAD"})
+
+
+def _cli_host_args(argv: Sequence[str]) -> list[str]:
+    hosts: list[str] = []
+    it = iter(argv)
+    for arg in it:
+        if arg == "--":
+            break
+        if arg == "--host":
+            val = next(it, None)
+            if val is not None:
+                hosts.append(val)
+        elif arg.startswith("--host="):
+            hosts.append(arg[len("--host=") :])
+    return hosts
+
+
+def _cli_has_flag(argv: Sequence[str], names: frozenset[str]) -> bool:
+    for arg in argv:
+        if arg == "--":
+            break
+        if arg in names or any(arg.startswith(f"{name}=") for name in names):
+            return True
+    return False
+
+
+def _assert_bind_allowed(settings: _settings.Settings) -> None:
+    """Layer-2 guard: refuse ASGI lifespan startup on any non-loopback, Unix
+    socket, or pre-bound fd bind unless ``SERVEDECK_API_TOKEN_FILE`` is loaded."""
+    if settings.api_token is not None:
+        return
+    if (
+        os.environ.get("UVICORN_UDS", "").strip()
+        or os.environ.get("UVICORN_FD", "").strip()
+        or _cli_has_flag(sys.argv[1:], frozenset({"--uds", "--fd"}))
+    ):
+        raise RuntimeError(
+            "servedeck: --uds/--fd bind requires SERVEDECK_API_TOKEN_FILE (mode 0600)"
+        )
+    candidates: list[str] = [settings.listen_host]
+    uvicorn_host = os.environ.get("UVICORN_HOST", "").strip()
+    if uvicorn_host:
+        candidates.append(uvicorn_host)
+    candidates.extend(_cli_host_args(sys.argv[1:]))
+    for host in candidates:
+        if not _settings.is_loopback_host(host):
+            raise RuntimeError(
+                "servedeck: non-loopback bind requires SERVEDECK_API_TOKEN_FILE (mode 0600)"
+            )
+
+
+def _strip_ipv6_brackets(host: str) -> str:
+    h = host.strip()
+    if h.startswith("[") and h.endswith("]"):
+        return h[1:-1]
+    return h
+
+
+def _allowed_hostnames(settings: _settings.Settings, *, allow_test_host: bool) -> frozenset[str]:
+    hosts: set[str] = set(_settings.LOOPBACK_HOSTS)
+    if settings.api_token is not None:
+        listen_l = _strip_ipv6_brackets(settings.listen_host).lower()
+        if (
+            listen_l
+            and not _settings.is_loopback_host(listen_l)
+            and listen_l not in ("0.0.0.0", "::")
+        ):
+            hosts.add(listen_l)
+        extra_raw = os.environ.get("SERVEDECK_EXTRA_HOSTS", "")
+        for item in extra_raw.split(","):
+            entry_l = _strip_ipv6_brackets(item).lower()
+            if (
+                entry_l
+                and not any(c in entry_l for c in ("@", "/", "\\", "?", "#", "%"))
+                and not any(ch.isspace() for ch in entry_l)
+            ):
+                hosts.add(entry_l)
+    if allow_test_host:
+        hosts.add("testserver")
+    return frozenset(hosts)
+
+
+def _own_ports(request: Request, settings: _settings.Settings, *, allow_test_host: bool) -> set[int]:
+    server = request.scope.get("server")
+    if isinstance(server, (tuple, list)) and len(server) >= 2:
+        bind_host, bind_port = server[0], server[1]
+        if (
+            isinstance(bind_port, int)
+            and not isinstance(bind_port, bool)
+            and 1 <= bind_port <= 65535
+            and not (allow_test_host and bind_host == "testserver")
+        ):
+            return {bind_port}
+    return {settings.listen_port}
+
+
+def _host_header_allowed(
+    request: Request, settings: _settings.Settings, *, allow_test_host: bool
+) -> bool:
+    host_values = request.headers.getlist("host")
+    if len(host_values) != 1:
+        return False
+    raw_host = host_values[0].strip().lower()
+    if (
+        not raw_host
+        or any(c in raw_host for c in ("@", "/", "\\", "?", "#", "%"))
+        or any(ch.isspace() for ch in raw_host)
+    ):
+        return False
+    try:
+        parts = urlsplit(f"http://{raw_host}")
+        hostname = parts.hostname
+        port = parts.port
+    except ValueError:
+        return False
+    if hostname is None:
+        return False
+    canonical = f"[{hostname}]" if ":" in hostname else hostname
+    expected = f"{canonical}:{port}" if port is not None else canonical
+    if raw_host != expected:
+        return False
+    if hostname not in _allowed_hostnames(settings, allow_test_host=allow_test_host):
+        return False
+    own_ports = _own_ports(request, settings, allow_test_host=allow_test_host)
+    if port is not None:
+        return 1 <= port <= 65535 and port in own_ports
+    return (allow_test_host and hostname == "testserver") or 80 in own_ports
+
+
+def _parse_bearer_token(header_value: str) -> bytes | None:
+    if not header_value.startswith("Bearer "):
+        return None
+    raw_tok = header_value[7:]
+    if not raw_tok or any(ch.isspace() for ch in raw_tok):
+        return None
+    try:
+        return raw_tok.encode("ascii")
+    except UnicodeEncodeError:
+        return None
+
+
+def _unauthorized_response() -> JSONResponse:
+    return JSONResponse(
+        {"error": "unauthorized"},
+        status_code=401,
+        headers={"WWW-Authenticate": 'Bearer realm="servedeck"'},
+    )
+
+
+def _make_security_guard(rt: Runtime, *, allow_test_host: bool) -> Callable[[Request, Callable[[Request], Any]], Any]:
+    """Outermost LIFO middleware enforcing Layer-3 bind/peer isolation, strict
+    ``Host`` allowlisting (always on), and constant-time Bearer auth whenever
+    ``SERVEDECK_API_TOKEN_FILE`` is configured."""
+
+    async def _security_guard(request: Request, call_next: Callable[[Request], Any]) -> Any:
+        token = rt.settings.api_token
+        server = request.scope.get("server")
+        bind_host = (
+            server[0]
+            if isinstance(server, (tuple, list)) and len(server) >= 1 and server[0] is not None
+            else None
+        )
+        client_host = request.client.host if request.client is not None else None
+        peer_norm = client_host.lower() if isinstance(client_host, str) else None
+
+        if token is None:
+            if not allow_test_host and (bind_host is None or client_host is None):
+                log.critical(
+                    "servedeck.security.missing_endpoint_without_token bind=%r peer=%r path=%s",
+                    bind_host,
+                    client_host,
+                    request.url.path,
+                )
+                return JSONResponse({"error": "non_loopback_requires_token"}, status_code=403)
+            allowed_binds = (
+                _settings.LOOPBACK_HOSTS
+                | _settings.LOOPBACK_PEER_IPS
+                | ({"testserver"} if allow_test_host else set())
+            )
+            allowed_peers = _settings.LOOPBACK_PEER_IPS | (
+                {"testclient"} if allow_test_host else set()
+            )
+            bind_norm = _strip_ipv6_brackets(bind_host).lower() if isinstance(bind_host, str) else None
+            if (bind_host is not None and (bind_norm is None or bind_norm not in allowed_binds)) or (
+                client_host is not None and (peer_norm is None or peer_norm not in allowed_peers)
+            ):
+                log.critical(
+                    "servedeck.security.non_loopback_without_token bind=%r peer=%r path=%s",
+                    bind_host,
+                    client_host,
+                    request.url.path,
+                )
+                return JSONResponse({"error": "non_loopback_requires_token"}, status_code=403)
+
+        if not _host_header_allowed(request, rt.settings, allow_test_host=allow_test_host):
+            return JSONResponse({"error": "invalid_host"}, status_code=403)
+
+        request.state.authenticated = False
+        if token is not None:
+            auth_headers = request.headers.getlist("authorization")
+            has_auth = len(auth_headers) > 0
+            authed = False
+            if len(auth_headers) == 1:
+                got = _parse_bearer_token(auth_headers[0])
+                authed = got is not None and hmac.compare_digest(got, token)
+            loopback_peers = _settings.LOOPBACK_PEER_IPS | (
+                {"testclient"} if allow_test_host else set()
+            )
+            peer_is_loopback = peer_norm is not None and peer_norm in loopback_peers
+            path = request.url.path
+            method = request.method.upper()
+            raw_path = request.scope.get("raw_path")
+            if (
+                method in _SAFE_HEALTH_METHODS
+                and (path == "/api/health" or path in _LIVENESS_PASSTHROUGH_PATHS)
+                and raw_path in (None, b"", path.encode("ascii"))
+            ):
+                if has_auth:
+                    if not authed:
+                        return _unauthorized_response()
+                    request.state.authenticated = True
+                elif not peer_is_loopback:
+                    return _unauthorized_response()
+            else:
+                if not authed:
+                    return _unauthorized_response()
+                request.state.authenticated = True
+
+        return await call_next(request)
+
+    return _security_guard
 
 
 async def _same_origin_only(request: Request, call_next: Callable[[Request], Any]) -> Any:
-    """Refuse a cross-origin write to the control API.
+    """Refuse a cross-origin write to the control API and stateful gateway
+    passthrough endpoints (``/tokenize``, ``/detokenize``, ``/metrics``).
 
     Every mutation route takes its key in the PATH and no body, so
     ``POST /api/models/flashnext/stop`` is a CORS "simple request": any page
     in the operator's browser — any tab, any ad frame — can send it with
     ``fetch(..., {mode: "no-cors"})``, get an opaque response back, and stop
     the model, switch the card or rewrite every client's config, with nothing
-    in the journal but an access line. There is no API key and no CORS
-    middleware, so the only thing distinguishing "the dashboard" from "some
-    web page" is the Origin header the browser attaches to both.
+    in the journal but an access line. When running without a Bearer token on
+    single-UID loopback, ``Origin`` / ``Sec-Fetch-Site`` distinguish the
+    dashboard from another web page.
 
-    Non-browser callers (the CLI, curl, a script) send no Origin at all and
-    are unaffected; the gateway under ``/v1`` is deliberately NOT covered,
-    because a local tool calling the OpenAI API from a browser page is a use
-    case, not an attack, and it cannot change anything.
+    Non-browser callers (the CLI, curl, a script) send neither header and are
+    unaffected; the gateway under ``/v1`` is deliberately NOT covered, because
+    a local tool calling the OpenAI API from a browser page is a use case, not
+    an attack, and it cannot change anything.
     """
-    origin = request.headers.get("origin")
-    if (
-        origin
-        and request.method in _UNSAFE_METHODS
-        and request.url.path.startswith("/api/")
-        and not _origin_is_ours(request, origin)
+    path = request.url.path
+    if request.method in _UNSAFE_METHODS and (
+        path.startswith("/api/") or path in _EXTRA_STATE_PATHS
     ):
-        return JSONResponse(
-            {
-                "error": "cross_origin",
-                "message": (
-                    f"refusing a {request.method} from {origin}: the servedeck control API "
-                    "is only writable from its own page or from a terminal"
-                ),
-            },
-            status_code=403,
-        )
+        origin = request.headers.get("origin")
+        if origin is not None and not _origin_is_ours(request, origin):
+            return JSONResponse(
+                {
+                    "error": "cross_origin",
+                    "message": (
+                        f"refusing a {request.method} from {origin}: the servedeck control API "
+                        "is only writable from its own page or from a terminal"
+                    ),
+                },
+                status_code=403,
+            )
+        sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        if sec_fetch_site and sec_fetch_site != "same-origin":
+            return JSONResponse(
+                {
+                    "error": "cross_origin",
+                    "message": (
+                        f"refusing a {request.method} with Sec-Fetch-Site={sec_fetch_site!r}: "
+                        "the servedeck control API is only writable from its own page or from a terminal"
+                    ),
+                },
+                status_code=403,
+            )
     return await call_next(request)
 
 
@@ -1014,21 +1276,30 @@ def _origin_is_ours(request: Request, origin: str) -> bool:
     and the operator's bookmarks reach it as localhost, and a browser sends
     whichever one is in the address bar.
     """
-    from urllib.parse import urlsplit
-
-    parts = urlsplit(origin)
-    if parts.scheme not in ("http", "https"):
+    raw = origin.strip()
+    if not raw or "%" in raw or any(ch.isspace() for ch in raw):
         return False
-    port = parts.port or (443 if parts.scheme == "https" else 80)
+    try:
+        parts = urlsplit(raw)
+        parsed_port = parts.port
+    except ValueError:
+        return False
+    if parts.scheme not in ("http", "https") or parts.hostname is None:
+        return False
+    if parts.path != "" or parts.query or parts.fragment or parts.username or parts.password:
+        return False
+    port = parsed_port if parsed_port is not None else (443 if parts.scheme == "https" else 80)
     # The configured listen port, not only the request URL's: behind a test
     # client (and behind any proxy) the request URL carries no port at all,
     # and a guard that then rejected the page's own origin would break the
     # dashboard instead of protecting it.
     own_ports = {request.url.port or 0}
     rt = getattr(request.app.state, "rt", None)
+    allowed_hosts: frozenset[str] = _settings.LOOPBACK_HOSTS
     if rt is not None:
-        own_ports.add(rt.settings.listen_port)
-    return parts.hostname in ("127.0.0.1", "::1", "localhost") and port in own_ports
+        own_ports.update(_own_ports(request, rt.settings, allow_test_host=True))
+        allowed_hosts = _allowed_hostnames(rt.settings, allow_test_host=False)
+    return parts.hostname.lower() in allowed_hosts and port in own_ports
 
 
 def _claim(rt: Runtime, action: str, key: str, label: str) -> None:
@@ -1407,6 +1678,7 @@ def create_app(
     reconcile: bool = True,
     poll: bool = True,
     telemetry: bool | None = None,
+    allow_test_host: bool = False,
 ) -> FastAPI:
     """Build the ASGI app.
 
@@ -1420,6 +1692,7 @@ def create_app(
 
     @contextlib.asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        _assert_bind_allowed(rt.settings)
         rt.hub.bind(asyncio.get_running_loop())
         tasks: list[asyncio.Task[Any]] = []
         sampler: Any | None = None
@@ -1478,6 +1751,8 @@ def create_app(
     app = FastAPI(title="servedeck", docs_url=None, redoc_url=None, lifespan=lifespan)
     app.state.rt = rt
     app.middleware("http")(_same_origin_only)
+    # Registered after _same_origin_only so Starlette's LIFO stack runs it FIRST.
+    app.middleware("http")(_make_security_guard(rt, allow_test_host=allow_test_host))
 
     gw = _gateway.build_router(rt.routes, transport=gateway_transport)
     app.state.gateway_client = getattr(gw, "gateway_client", None)
@@ -1496,12 +1771,14 @@ def create_app(
 
 
 def _register_api(app: FastAPI, rt: Runtime) -> None:
-    @app.get("/api/health")
-    async def health() -> dict[str, Any]:
+    @app.api_route("/api/health", methods=["GET", "HEAD"])
+    async def health(request: Request) -> dict[str, Any]:
         """Deliberately the cheapest possible answer: no systemd, no GPU, no
         registry walk. ``_reconcile_after_bind`` polls this to learn whether we
         won the port, and a health check that could itself fail would make the
         reconcile decision depend on something other than the bind."""
+        if rt.settings.api_token is not None and not getattr(request.state, "authenticated", False):
+            return {"ok": True}
         return {
             "ok": True,
             "service": "servedeck",

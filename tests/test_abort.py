@@ -73,7 +73,7 @@ def _app_with_abort(tmp_path: Path, ctl: Any) -> Any:
     )
     return _app.create_app(
         settings, registry=_models.load(models_path), control=ctl,
-        reconcile=False, poll=False,
+        reconcile=False, poll=False, allow_test_host=True,
     )
 
 
