@@ -82,26 +82,49 @@ class Load:
     pool_tokens: int | None = None
 
 
+_RUNNING_METRICS = ("vllm:num_requests_running", "sglang:num_running_reqs", "sglang_num_running_reqs")
+_WAITING_METRICS = ("vllm:num_requests_waiting", "sglang:num_queue_reqs", "sglang_num_queue_reqs")
+_PREEMPTION_METRICS = ("vllm:num_preemptions_total", "sglang:num_retracted_reqs", "sglang_num_retracted_reqs")
+_POOL_GAUGE_METRICS = ("sglang:max_total_num_tokens", "sglang_max_total_num_tokens")
+
+
+def _sum_series(rows: list[tuple[dict[str, str], float]]) -> float:
+    """Aggregate gauge rows, preferring ``tp_rank="0"`` when multi-rank TP duplicates exist."""
+    tp_zero = [v for labels, v in rows if labels.get("tp_rank") == "0"]
+    if tp_zero:
+        return sum(tp_zero)
+    return sum(v for _labels, v in rows)
+
+
 def read_load(text: str) -> Load:
-    """Parse a ``/metrics`` exposition into a :class:`Load`."""
+    """Parse a vLLM or SGLang ``/metrics`` exposition into a :class:`Load`."""
     p = parse_prometheus(text)
 
-    def gauge(name: str) -> float | None:
-        rows = p.get(name)
-        return sum(v for _labels, v in rows) if rows else None
+    def first_gauge(names: tuple[str, ...]) -> float | None:
+        for name in names:
+            rows = p.get(name)
+            if rows:
+                return _sum_series(rows)
+        return None
 
-    pool = None
+    pool: int | None = None
     for labels, _v in p.get("vllm:cache_config_info", []):
         try:
             pool = int(labels["kv_cache_size_tokens"])
         except (KeyError, ValueError):
             pool = None
         break
-    running, waiting = gauge("vllm:num_requests_running"), gauge("vllm:num_requests_waiting")
+    if pool is None:
+        pool_gauge = first_gauge(_POOL_GAUGE_METRICS)
+        if pool_gauge is not None and pool_gauge > 0:
+            pool = int(pool_gauge)
+
+    running = first_gauge(_RUNNING_METRICS)
+    waiting = first_gauge(_WAITING_METRICS)
     return Load(
         running=None if running is None else int(running),
         waiting=None if waiting is None else int(waiting),
-        preemptions=gauge("vllm:num_preemptions_total"),
+        preemptions=first_gauge(_PREEMPTION_METRICS),
         pool_tokens=pool,
     )
 

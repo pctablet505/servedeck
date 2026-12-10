@@ -794,3 +794,43 @@ def test_a_route_with_no_policies_never_parses_the_request():
     call(app, "POST", "/v1/chat/completions", content=sent,
          headers={"content-type": "application/json"})
     assert up.last.content == sent
+
+
+def test_proxied_responses_emit_authoritative_model_rev_header():
+    """Every proxied path (JSON, SSE, raw passthrough) emits X-Servedeck-Model-Rev
+    with the resolved concrete route.model_id and strips any spoofed upstream value."""
+    route = Route(
+        model_id="Qwen4-35B-A3B",
+        port=8001,
+        aliases=("main",),
+        live=True,
+        policies=RoutePolicies(ctx=131072, mirror_reasoning=True),
+    )
+    table = FakeRouteTable([route], main_name="Qwen4-35B-A3B")
+    app, up = rig(table)
+    up.headers = {"x-servedeck-model-rev": "spoofed-model"}
+
+    # Buffered JSON response via mutable alias "main"
+    up.media = "application/json"
+    up.body = b'{"choices":[{"message":{"content":"ok"}}]}'
+    r_json = call(app, "POST", "/v1/chat/completions",
+                  content=b'{"model":"main","messages":[]}',
+                  headers={"content-type": "application/json"})
+    assert r_json.status_code == 200
+    assert r_json.headers.get_list("x-servedeck-model-rev") == ["Qwen4-35B-A3B"]
+
+    # SSE streaming response via mutable alias "main"
+    up.media = "text/event-stream"
+    up.body = b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n'
+    r_sse = call(app, "POST", "/v1/chat/completions",
+                 content=b'{"model":"main","stream":true,"messages":[]}',
+                 headers={"content-type": "application/json"})
+    assert r_sse.status_code == 200
+    assert r_sse.headers.get_list("x-servedeck-model-rev") == ["Qwen4-35B-A3B"]
+
+    # Raw non-JSON passthrough (/metrics)
+    up.media = "text/plain"
+    up.body = b"sglang:num_running_reqs 1\n"
+    r_raw = call(app, "GET", "/metrics")
+    assert r_raw.status_code == 200
+    assert r_raw.headers.get_list("x-servedeck-model-rev") == ["Qwen4-35B-A3B"]

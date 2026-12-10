@@ -84,6 +84,29 @@ def test_an_unreadable_scrape_is_unknown_not_zero() -> None:
     assert batch.read_load("") == batch.Load()
 
 
+def test_read_load_parses_sglang_metrics_and_deduplicates_tp_ranks() -> None:
+    sglang_text = (
+        'sglang:num_running_reqs{model_name="Qwen4-35B-A3B",tp_rank="0"} 6.0\n'
+        'sglang:num_running_reqs{model_name="Qwen4-35B-A3B",tp_rank="1"} 6.0\n'
+        'sglang:num_queue_reqs{model_name="Qwen4-35B-A3B",tp_rank="0"} 2.0\n'
+        'sglang:num_queue_reqs{model_name="Qwen4-35B-A3B",tp_rank="1"} 2.0\n'
+        'sglang:num_retracted_reqs{model_name="Qwen4-35B-A3B",tp_rank="0"} 3.0\n'
+        'sglang:num_retracted_reqs{model_name="Qwen4-35B-A3B",tp_rank="1"} 3.0\n'
+        'sglang:max_total_num_tokens{model_name="Qwen4-35B-A3B",tp_rank="0"} 5800000.0\n'
+        'sglang:max_total_num_tokens{model_name="Qwen4-35B-A3B",tp_rank="1"} 5800000.0\n'
+    )
+    load = batch.read_load(sglang_text)
+    assert load == batch.Load(running=6, waiting=2, preemptions=3.0, pool_tokens=5_800_000)
+
+    # Underscore metric names also parse cleanly, and missing capacity stays None (never fabricated).
+    underscore_text = (
+        'sglang_num_running_reqs{model_name="m"} 4\n'
+        'sglang_num_queue_reqs{model_name="m"} 1\n'
+        'sglang_num_retracted_reqs{model_name="m"} 0\n'
+    )
+    assert batch.read_load(underscore_text) == batch.Load(running=4, waiting=1, preemptions=0.0, pool_tokens=None)
+
+
 # --------------------------------------------------------------------------
 # Limiter
 # --------------------------------------------------------------------------

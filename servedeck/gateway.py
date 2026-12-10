@@ -387,12 +387,22 @@ def _forward_headers(request: Request) -> list[tuple[bytes, bytes]]:
     return out
 
 
-def _response_headers(upstream: httpx.Response) -> dict[str, str]:
-    return {
+#: Authoritative response header naming the concrete ``route.model_id`` that
+#: handled a proxied request, so clients resolving mutable aliases like ``main``
+#: do not face a ``/v1/models`` TOCTOU race across model switches.
+MODEL_REV_HEADER = "X-Servedeck-Model-Rev"
+
+
+def _response_headers(upstream: httpx.Response, *, model_rev: str | None = None) -> dict[str, str]:
+    rev_lower = MODEL_REV_HEADER.lower()
+    out = {
         k: v
         for k, v in upstream.headers.items()
-        if k.lower() not in policies.DROP_RESPONSE_HEADERS
+        if k.lower() not in policies.DROP_RESPONSE_HEADERS and k.lower() != rev_lower
     }
+    if model_rev and "\r" not in model_rev and "\n" not in model_rev:
+        out[MODEL_REV_HEADER] = model_rev
+    return out
 
 
 async def _drain(rest: AsyncIterator[bytes] | None) -> bytes:
@@ -473,7 +483,7 @@ async def _proxy(
     except Exception as exc:  # noqa: BLE001 — any transport failure is a 502
         return upstream_unavailable_response(route, exc)
 
-    headers = _response_headers(upstream)
+    headers = _response_headers(upstream, model_rev=route.model_id)
     media = upstream.headers.get("content-type", "")
     # Whether a response is transformed is decided by its **upstream
     # Content-Type**, never by whether the request said stream=true: the proxy
@@ -680,6 +690,7 @@ def build_router(
 
 
 __all__ = [
+    "MODEL_REV_HEADER",
     "Route",
     "RoutePolicies",
     "RouteTable",
