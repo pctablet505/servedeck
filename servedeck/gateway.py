@@ -391,6 +391,12 @@ def _forward_headers(request: Request) -> list[tuple[bytes, bytes]]:
 #: handled a proxied request, so clients resolving mutable aliases like ``main``
 #: do not face a ``/v1/models`` TOCTOU race across model switches.
 MODEL_REV_HEADER = "X-Servedeck-Model-Rev"
+#: Liveness endpoints kept minimal (no model revision disclosure to unauthenticated probes).
+_LIVENESS_PASSTHROUGH_PATHS = frozenset({"/health", "/ping"})
+
+
+def _is_rfc9110_header_value(value: str) -> bool:
+    return bool(value) and value == value.strip() and all(0x20 <= ord(ch) <= 0x7E for ch in value)
 
 
 def _response_headers(upstream: httpx.Response, *, model_rev: str | None = None) -> dict[str, str]:
@@ -400,7 +406,7 @@ def _response_headers(upstream: httpx.Response, *, model_rev: str | None = None)
         for k, v in upstream.headers.items()
         if k.lower() not in policies.DROP_RESPONSE_HEADERS and k.lower() != rev_lower
     }
-    if model_rev and "\r" not in model_rev and "\n" not in model_rev:
+    if model_rev is not None and _is_rfc9110_header_value(model_rev):
         out[MODEL_REV_HEADER] = model_rev
     return out
 
@@ -483,7 +489,8 @@ async def _proxy(
     except Exception as exc:  # noqa: BLE001 — any transport failure is a 502
         return upstream_unavailable_response(route, exc)
 
-    headers = _response_headers(upstream, model_rev=route.model_id)
+    model_rev = None if request.url.path in _LIVENESS_PASSTHROUGH_PATHS else route.model_id
+    headers = _response_headers(upstream, model_rev=model_rev)
     media = upstream.headers.get("content-type", "")
     # Whether a response is transformed is decided by its **upstream
     # Content-Type**, never by whether the request said stream=true: the proxy

@@ -834,3 +834,39 @@ def test_proxied_responses_emit_authoritative_model_rev_header():
     r_raw = call(app, "GET", "/metrics")
     assert r_raw.status_code == 200
     assert r_raw.headers.get_list("x-servedeck-model-rev") == ["Qwen4-35B-A3B"]
+
+    # Liveness probes (/health, /ping) stay minimal (strip upstream spoof and omit model rev).
+    for liveness in ("/health", "/ping"):
+        r_live = call(app, "GET", liveness)
+        assert r_live.status_code == 200
+        assert "x-servedeck-model-rev" not in r_live.headers
+
+    # Gateway-originated /v1/models and 404 errors do not emit X-Servedeck-Model-Rev.
+    assert "x-servedeck-model-rev" not in call(app, "GET", "/v1/models").headers
+    r_404 = call(app, "POST", "/v1/chat/completions",
+                 content=b'{"model":"missing","messages":[]}',
+                 headers={"content-type": "application/json"})
+    assert r_404.status_code == 404 and "x-servedeck-model-rev" not in r_404.headers
+
+
+@pytest.mark.parametrize(
+    "bad_id",
+    ["Qwen4\u201435B", "Qwen4\x00evil", "Qwen4\x0bevil", "Qwen4\x7f", " Qwen4 ", "Qwen4\r\nX-Injected: 1"],
+)
+def test_malformed_model_id_is_omitted_from_model_rev_header(bad_id: str):
+    route = Route(
+        model_id=bad_id,
+        port=8001,
+        aliases=("main",),
+        live=True,
+        policies=RoutePolicies(ctx=8192),
+    )
+    app, up = rig(FakeRouteTable([route], main_name=bad_id))
+    up.headers = {"X-Servedeck-Model-Rev": "spoofed"}
+    up.media = "application/json"
+    up.body = b'{"ok":true}'
+    r = call(app, "POST", "/v1/chat/completions",
+             content=b'{"model":"main","messages":[]}',
+             headers={"content-type": "application/json"})
+    assert r.status_code == 200
+    assert "x-servedeck-model-rev" not in r.headers
