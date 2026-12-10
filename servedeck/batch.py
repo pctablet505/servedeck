@@ -43,6 +43,8 @@ import it. Frozen pipelines are not changed; new code adopts it.
 
 from __future__ import annotations
 
+import http.client
+import math
 import os
 import threading
 import time
@@ -80,29 +82,85 @@ class Load:
     waiting: int | None = None
     preemptions: float | None = None
     pool_tokens: int | None = None
+    retracted: int | None = None
+
+
+_RUNNING_METRICS = ("vllm:num_requests_running", "sglang:num_running_reqs", "sglang_num_running_reqs")
+_WAITING_METRICS = ("vllm:num_requests_waiting", "sglang:num_queue_reqs", "sglang_num_queue_reqs")
+_PREEMPTION_COUNTERS = (
+    "vllm:num_preemptions_total",
+    "sglang:num_retracted_requests_total",
+    "sglang_num_retracted_requests_total",
+)
+_RETRACTED_GAUGES = ("sglang:num_retracted_reqs", "sglang_num_retracted_reqs")
+_POOL_GAUGE_METRICS = ("sglang:max_total_num_tokens", "sglang_max_total_num_tokens")
+
+
+def _rank_key(rank: str) -> tuple[int, int | str]:
+    try:
+        return (0, int(rank))
+    except ValueError:
+        return (1, rank)
+
+
+def _pick_rank(rows: list[tuple[dict[str, str], float]], label: str) -> list[tuple[dict[str, str], float]]:
+    present = [labels[label] for labels, _v in rows if label in labels]
+    if not present:
+        return rows
+    chosen = "0" if "0" in present else min(present, key=_rank_key)
+    return [(labels, v) for labels, v in rows if labels.get(label) == chosen]
+
+
+def _sum_series(rows: list[tuple[dict[str, str], float]]) -> float | None:
+    """Aggregate finite non-negative rows, deduplicating PP/TP ranks within each DP rank."""
+    valid = [(labels, v) for labels, v in rows if math.isfinite(v) and v >= 0.0]
+    if not valid:
+        return None
+    by_dp: dict[str | None, list[tuple[dict[str, str], float]]] = {}
+    for labels, v in valid:
+        by_dp.setdefault(labels.get("dp_rank"), []).append((labels, v))
+    total = 0.0
+    for group in by_dp.values():
+        selected = _pick_rank(_pick_rank(group, "pp_rank"), "tp_rank")
+        total += sum(v for _labels, v in selected)
+    return total if math.isfinite(total) else None
 
 
 def read_load(text: str) -> Load:
-    """Parse a ``/metrics`` exposition into a :class:`Load`."""
+    """Parse a vLLM or SGLang ``/metrics`` exposition into a :class:`Load`."""
     p = parse_prometheus(text)
 
-    def gauge(name: str) -> float | None:
-        rows = p.get(name)
-        return sum(v for _labels, v in rows) if rows else None
+    def first_gauge(names: tuple[str, ...]) -> float | None:
+        for name in names:
+            rows = p.get(name)
+            if rows:
+                val = _sum_series(rows)
+                if val is not None:
+                    return val
+        return None
 
-    pool = None
+    pool: int | None = None
     for labels, _v in p.get("vllm:cache_config_info", []):
         try:
-            pool = int(labels["kv_cache_size_tokens"])
+            parsed_pool = int(labels["kv_cache_size_tokens"])
+            pool = parsed_pool if parsed_pool > 0 else None
         except (KeyError, ValueError):
             pool = None
         break
-    running, waiting = gauge("vllm:num_requests_running"), gauge("vllm:num_requests_waiting")
+    if pool is None:
+        pool_gauge = first_gauge(_POOL_GAUGE_METRICS)
+        if pool_gauge is not None and math.isfinite(pool_gauge) and pool_gauge > 0:
+            pool = int(pool_gauge)
+
+    running = first_gauge(_RUNNING_METRICS)
+    waiting = first_gauge(_WAITING_METRICS)
+    retracted = first_gauge(_RETRACTED_GAUGES)
     return Load(
         running=None if running is None else int(running),
         waiting=None if waiting is None else int(waiting),
-        preemptions=gauge("vllm:num_preemptions_total"),
+        preemptions=first_gauge(_PREEMPTION_COUNTERS),
         pool_tokens=pool,
+        retracted=None if retracted is None else int(retracted),
     )
 
 
@@ -117,7 +175,7 @@ def fetch_load(url: str = DEFAULT_METRICS_URL, timeout_s: float = 5.0) -> Load |
             req.add_unredirected_header("Authorization", f"Bearer {tok.decode('ascii')}")
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             return read_load(resp.read().decode("utf-8", "replace"))
-    except (OSError, ValueError, _settings.SettingsError):
+    except (OSError, ValueError, ArithmeticError, http.client.HTTPException, _settings.SettingsError):
         return None
 
 
@@ -212,20 +270,31 @@ class Limiter:
     def observe(self, load: Load | None) -> int:
         if load is None:
             return self.limit
-        preempted = (
-            load.preemptions is not None
-            and self._last_preemptions is not None
-            and load.preemptions > self._last_preemptions
+        valid_preemptions = (
+            load.preemptions
+            if load.preemptions is not None and math.isfinite(load.preemptions) and load.preemptions >= 0.0
+            else None
         )
-        if load.preemptions is not None:
-            self._last_preemptions = load.preemptions
+        preempted = (
+            valid_preemptions is not None
+            and self._last_preemptions is not None
+            and valid_preemptions > self._last_preemptions
+        )
+        if valid_preemptions is not None:
+            self._last_preemptions = valid_preemptions
+        retracted_active = load.retracted is not None and load.retracted > 0
         self._waiting_run = self._waiting_run + 1 if (load.waiting or 0) > 0 else 0
         queued = self._waiting_run >= self.waiting_polls
-        if preempted or queued:
+        if preempted or retracted_active or queued:
             self._calm_run = 0
             new = max(self.floor, self.limit - max(1, self.limit // 4))
             if new != self.limit:
-                why = "preemption" if preempted else f"{load.waiting} waiting"
+                if preempted:
+                    why = "preemption"
+                elif retracted_active:
+                    why = f"{load.retracted} retracted"
+                else:
+                    why = f"{load.waiting} waiting"
                 self._set(new, why)
             return self.limit
         self._calm_run += 1

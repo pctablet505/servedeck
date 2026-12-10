@@ -84,6 +84,68 @@ def test_an_unreadable_scrape_is_unknown_not_zero() -> None:
     assert batch.read_load("") == batch.Load()
 
 
+def test_read_load_parses_sglang_metrics_and_deduplicates_pp_tp_dp_ranks() -> None:
+    sglang_text = (
+        'sglang:num_running_reqs{model_name="Qwen4-35B-A3B",pp_rank="0",tp_rank="0"} 6.0\n'
+        'sglang:num_running_reqs{model_name="Qwen4-35B-A3B",pp_rank="0",tp_rank="1"} 6.0\n'
+        'sglang:num_running_reqs{model_name="Qwen4-35B-A3B",pp_rank="1",tp_rank="0"} 6.0\n'
+        'sglang:num_queue_reqs{model_name="Qwen4-35B-A3B",pp_rank="0",tp_rank="0"} 2.0\n'
+        'sglang:num_queue_reqs{model_name="Qwen4-35B-A3B",pp_rank="1",tp_rank="0"} 2.0\n'
+        'sglang:num_retracted_requests_total{model_name="Qwen4-35B-A3B",pp_rank="0",tp_rank="0"} 9.0\n'
+        'sglang:num_retracted_reqs{model_name="Qwen4-35B-A3B",pp_rank="0",tp_rank="0"} 3.0\n'
+        'sglang:max_total_num_tokens{model_name="Qwen4-35B-A3B",pp_rank="0",tp_rank="0"} 5800000.0\n'
+        'sglang:max_total_num_tokens{model_name="Qwen4-35B-A3B",pp_rank="1",tp_rank="0"} 5800000.0\n'
+    )
+    load = batch.read_load(sglang_text)
+    assert load == batch.Load(running=6, waiting=2, preemptions=9.0, pool_tokens=5_800_000, retracted=3)
+
+    # Multi-DP ranks with global tp_rank labels sum across DP ranks without dropping dp_rank="1".
+    multi_dp = (
+        'sglang:num_running_reqs{dp_rank="0",tp_rank="0"} 3.0\n'
+        'sglang:num_running_reqs{dp_rank="0",tp_rank="1"} 3.0\n'
+        'sglang:num_running_reqs{dp_rank="1",tp_rank="2"} 4.0\n'
+        'sglang:num_running_reqs{dp_rank="1",tp_rank="3"} 4.0\n'
+    )
+    assert batch.read_load(multi_dp).running == 7
+
+    # Underscore variants parse cleanly; missing capacity stays None.
+    underscore_text = (
+        'sglang_num_running_reqs{model_name="m"} 4\n'
+        'sglang_num_queue_reqs{model_name="m"} 1\n'
+        'sglang_num_retracted_requests_total{model_name="m"} 5\n'
+        'sglang_num_retracted_reqs{model_name="m"} 0\n'
+    )
+    assert batch.read_load(underscore_text) == batch.Load(
+        running=4, waiting=1, preemptions=5.0, pool_tokens=None, retracted=0
+    )
+
+
+def test_read_load_and_limiter_ignore_nonfinite_and_handle_retracted_gauge() -> None:
+    bad_scrape = (
+        'sglang:num_running_reqs +Inf\n'
+        'sglang:num_queue_reqs NaN\n'
+        'sglang:num_retracted_requests_total -1.0\n'
+        'sglang:max_total_num_tokens +Inf\n'
+    )
+    assert batch.read_load(bad_scrape) == batch.Load()
+
+    # Non-finite or negative preemption values never poison _last_preemptions.
+    lim = batch.Limiter(8, calm_polls=3)
+    lim.observe(batch.Load(waiting=0, preemptions=1.0))
+    lim.observe(batch.Load(waiting=0, preemptions=float("nan")))
+    lim.observe(batch.Load(waiting=0, preemptions=float("inf")))
+    lim.observe(batch.Load(waiting=0, preemptions=-1.0))
+    assert lim.limit == 8
+    lim.observe(batch.Load(waiting=0, preemptions=50.0))
+    assert lim.limit == 6
+
+    # Sustained non-zero retracted gauge must keep cutting/holding and never grow back during retractions.
+    lim_g = batch.Limiter(8, floor=1, calm_polls=2)
+    for _ in range(4):
+        lim_g.observe(batch.Load(waiting=0, retracted=2))
+    assert lim_g.limit < 6 and lim_g.history[-1][2] == "2 retracted"
+
+
 # --------------------------------------------------------------------------
 # Limiter
 # --------------------------------------------------------------------------
