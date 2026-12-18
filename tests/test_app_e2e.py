@@ -240,10 +240,10 @@ def _stub_is_stopped_between_tests(server):
         with contextlib.suppress(Exception):
             resp = httpx.post(f"{BASE}/api/models/stub/stop", timeout=10.0)
             accepted = resp.status_code == 202
-        if not accepted:
+        if not accepted or not wait_until(_unit_gone_safe, 60):
             with contextlib.suppress(_units.UnitError):
                 _units.stop(STUB_UNIT, timeout_s=60)
-        wait_until(_unit_gone_safe, 60)
+            wait_until(_unit_gone_safe, 60)
     with contextlib.suppress(Exception):
         wait_until(lambda: state().get("busy") is None, 30)
 
@@ -431,10 +431,10 @@ def _stop_stub_cleanly() -> None:
             with contextlib.suppress(Exception):
                 resp = httpx.post(f"{BASE}/api/models/stub/stop", timeout=10.0)
                 accepted = resp.status_code == 202
-            if not accepted:
+            if not accepted or not wait_until(_unit_gone_safe, 60):
                 with contextlib.suppress(_units.UnitError):
                     _units.stop(STUB_UNIT, timeout_s=60)
-            wait_until(_unit_gone_safe, 60)
+                wait_until(_unit_gone_safe, 60)
         return
     try:
         assert wait_until(lambda: state().get("busy") is None, 30), state().get("busy")

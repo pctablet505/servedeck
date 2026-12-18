@@ -496,6 +496,7 @@ def test_check_model_units_live_real_systemctl():
     for name in known:
         assert name in by_name, results
         assert by_name[name].detail in ("running", "not running") or "failed" in by_name[name].detail, by_name[name]
+        assert by_name[name].ok is ("failed" not in by_name[name].detail), by_name[name]
     for r in results:
         if r.name not in known:
             assert r.ok is False, r

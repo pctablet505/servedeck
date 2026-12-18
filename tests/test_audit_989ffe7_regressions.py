@@ -1816,3 +1816,85 @@ def test_linux_state_reflects_live_busy_and_refreshes_stale_post_mutation_state(
         assert any(et == "state" for et, _ in published)
 
     asyncio.run(_run_early_abort_and_exception())
+
+    # 4. Cold-start retry loop in GET /api/state, 3-attempt fallback, live-busy
+    # overlay inside `_install_state`, `api_server_adopt`, and `_reconcile_after_bind`.
+    d4 = tmp_path / "c4"
+    d4.mkdir()
+    cfg4 = _make_settings(d4, host="127.0.0.1", port=8010, token=token)
+    app4 = _app.create_app(cfg4, reconcile=False, poll=False)
+    rt4 = app4.state.rt
+    rt4.state = {}
+    rt4.state_epoch = 0
+    rt4.mutation_epoch = 0
+    rt4.completed_mutation_epoch = 0
+    orig_build = _app.build_state
+    attempt = 0
+
+    async def _racing_build(runtime: Any, **kw: Any) -> dict[str, Any]:
+        nonlocal attempt
+        attempt += 1
+        if attempt == 1:
+            # Mutation completes mid-build while rt.state is still empty!
+            runtime.mutation_epoch = 3
+            runtime.completed_mutation_epoch = 3
+            return {"models": [{"key": "alpha", "live": True, "ready": True}], "busy": None}
+        # Mutation 2 claims busy mid-build on attempt 2; _install_state must overlay live busy
+        runtime.busy = {"action": "start", "key": "alpha", "label": "start alpha"}
+        return {"models": [{"key": "alpha", "live": False, "ready": False}], "busy": None}
+
+    monkeypatch.setattr(_app, "build_state", _racing_build)
+    with TestClient(app4, base_url="http://127.0.0.1:8010") as client:
+        r4 = client.get("/api/state", headers=headers)
+        assert r4.status_code == 200
+        d4_doc = r4.json()
+        assert attempt == 2
+        assert d4_doc["models"][0]["live"] is False
+        assert d4_doc["busy"] == {"action": "start", "key": "alpha", "label": "start alpha"}
+        assert rt4.state["busy"] == {"action": "start", "key": "alpha", "label": "start alpha"}
+        assert rt4.state_epoch == 3
+
+        # 3-attempt exhaustion returns fresh_fallback without regressing state_epoch
+        rt4.busy = None
+        rt4.mutation_epoch = 4
+        rt4.completed_mutation_epoch = 4
+        exhaust_calls = 0
+
+        async def _always_raced(runtime: Any, **kw: Any) -> dict[str, Any]:
+            nonlocal exhaust_calls
+            exhaust_calls += 1
+            runtime.mutation_epoch += 1
+            runtime.completed_mutation_epoch = runtime.mutation_epoch
+            return {"models": [{"key": "alpha", "live": False, "attempt": exhaust_calls}], "busy": None}
+
+        monkeypatch.setattr(_app, "build_state", _always_raced)
+        r4b = client.get("/api/state", headers=headers)
+        assert r4b.status_code == 200
+        assert exhaust_calls == 3
+        assert r4b.json()["models"][0]["attempt"] == 3
+        assert rt4.state_epoch == 3
+
+        # Restore build_state and verify POST /api/server/adopt advances epochs
+        monkeypatch.setattr(_app, "build_state", orig_build)
+        rt4.control.adopt = lambda: _control.Adoption(adopted=(), unknown_units=())  # type: ignore[method-assign]
+        before_adopt = rt4.completed_mutation_epoch
+        r_ad = client.post("/api/server/adopt", headers=headers, json={})
+        assert r_ad.status_code == 200
+        assert rt4.completed_mutation_epoch > before_adopt
+        assert rt4.state_epoch == rt4.completed_mutation_epoch
+
+    # `_reconcile_after_bind` advances completed_mutation_epoch on completion
+    d5 = tmp_path / "c5"
+    d5.mkdir()
+    cfg5 = _make_settings(d5, host="127.0.0.1", port=8010, token=token)
+    app5 = _app.create_app(cfg5, reconcile=False, poll=False)
+    rt5 = app5.state.rt
+    rt5.control.reconcile = lambda want, **kw: _control.Reconciliation(  # type: ignore[method-assign]
+        already_live=(), started=(), refused=(), booting=()
+    )
+
+    async def _probe_ok(_url: str) -> tuple[bool, str | None]:
+        return True, rt5.instance_id
+
+    asyncio.run(_app._reconcile_after_bind(rt5, probe=_probe_ok, interval_s=0.001, timeout_s=1.0))
+    assert rt5.completed_mutation_epoch == rt5.mutation_epoch and rt5.completed_mutation_epoch > 0

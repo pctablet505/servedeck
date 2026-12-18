@@ -841,17 +841,18 @@ def _install_state(
 ) -> bool:
     """Atomically install ``fresh`` into ``rt.state`` when ``epoch_before`` is
     at least as new as both the latest completed mutation and the currently
-    installed state (or when no state exists yet). Publishes an SSE ``state``
+    installed state. Overlays live ``rt.busy`` and publishes an SSE ``state``
     frame whenever the comparable state changed so on-demand ``/api/state``
     refreshes never suppress ``_poll_loop``'s broadcast."""
     min_epoch = max(rt.completed_mutation_epoch, rt.state_epoch)
-    if rt.state and epoch_before < min_epoch:
+    if epoch_before < min_epoch:
         return False
+    if fresh.get("busy") != rt.busy:
+        fresh = {**fresh, "busy": rt.busy}
     prev = rt.state
     changed = always_publish or not prev or _state_changed(prev, fresh)
     rt.state = fresh
-    if epoch_before >= min_epoch:
-        rt.state_epoch = epoch_before
+    rt.state_epoch = epoch_before
     rt.first_state.set()
     if changed:
         rt.hub.publish("state", fresh)
@@ -870,10 +871,11 @@ async def _poll_loop(rt: Runtime) -> None:
             log.exception("state poll failed")
             await asyncio.sleep(POLL_INTERVAL_S)
             continue
-        if epoch_before == rt.mutation_epoch or not rt.state:
-            _install_state(rt, state, epoch_before)
+        if (epoch_before == rt.mutation_epoch or not rt.state) and _install_state(
+            rt, state, epoch_before
+        ):
             # v1's page paints the live strip from this every poll, changed or not.
-            rt.hub.publish("telemetry", _legacy.telemetry_payload(state))
+            rt.hub.publish("telemetry", _legacy.telemetry_payload(rt.state))
         _recover_desired(rt)
         await asyncio.sleep(POLL_INTERVAL_S)
 
