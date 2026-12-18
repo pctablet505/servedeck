@@ -1825,12 +1825,23 @@ function paintServingMeta() {
   // that is running, and which showed a stale figure for a server started at
   // a different length.
   const liveCtx = up.max_model_len || (s.supervisor || {}).max_model_len || ctx;
-  // The whole URL, not `:8002`. This is the string a user pastes into a
-  // client, and a bare port is not pasteable — they had to reconstruct the
-  // scheme and host by hand every time.
+  // Upstream vLLM engines bind plaintext HTTP on loopback only. Show the
+  // loopback engine URL when browsing locally over HTTP, and the reachable
+  // gateway URL (`${location.origin}/v1`) when browsing over TLS or from a
+  // remote hostname so we never display an unreachable remote engine port.
   const host = (typeof location !== "undefined" && location.hostname) || "localhost";
   const proto = (typeof location !== "undefined" && location.protocol) || "http:";
-  const base = up.port ? `${proto}//${host}:${up.port}` : "—";
+  const isLocalHttp = proto === "http:" && (host === "localhost" || host === "127.0.0.1");
+  const localBase = up.port
+    ? (host === "127.0.0.1" ? `http://127.0.0.1:${up.port}` : `http://localhost:${up.port}`)
+    : "—";
+  const base = !up.port
+    ? "—"
+    : (isLocalHttp
+        ? localBase
+        : (typeof location !== "undefined" && location.origin
+            ? `${location.origin}/v1`
+            : localBase));
   // One segment per figure, each an element of its own, each LABEL FIRST.
   //
   // Two defects fixed here. (1) The whole line was one text node, so it
@@ -2684,7 +2695,7 @@ async function init() {
   const off = $("offload");
   if (off) {
     off.oninput = (e) => {
-      const cap = Math.max(0, Number(off.max) || 160);
+      const cap = off.max !== "" && isFinite(Number(off.max)) ? Math.max(0, Number(off.max)) : 160;
       const n = Math.round(+e.target.value);
       offloadGib = isFinite(n) ? Math.min(cap, Math.max(0, n)) : 0;
       if (e.target.value !== "" && e.target.value !== String(offloadGib)) {

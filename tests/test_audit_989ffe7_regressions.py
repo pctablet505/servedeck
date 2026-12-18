@@ -895,8 +895,10 @@ def test_h10_h11_h14_m8_m9_m11_m12_control_fixes(
     assert "alpha" not in rec.started
 
     # M8: generation-pinned abort ignores stale generation
+    rt.control._boot_gen["alpha"] = 7
     rt.control._booting.add("alpha")
     gen = rt.control.boot_generation("alpha")
+    assert gen == 7
     assert rt.control.abort("alpha", stop_unit=False, generation=gen + 99) is False
     assert rt.control.abort("alpha", stop_unit=False, generation=gen) is True
 
@@ -1364,6 +1366,54 @@ if (range.max !== 4096 || range.min !== 4096) {
   throw new Error("expected ctxRange={min:4096,max:4096}, got " + JSON.stringify(range));
 }
 
+// EGM W2: off.max="0" must clamp input to 0 (never fallback to 160 via ||)
+const offLineMatch = src.match(/const cap = off\.max !== "" && isFinite\(Number\(off\.max\)\) \? Math\.max\(0, Number\(off\.max\)\) : 160;/);
+if (!offLineMatch) {
+  throw new Error("missing zero-safe offload max cap parsing");
+}
+const capZero = (function(maxVal) {
+  const off = { max: maxVal };
+  return off.max !== "" && isFinite(Number(off.max)) ? Math.max(0, Number(off.max)) : 160;
+})("0");
+if (capZero !== 0) {
+  throw new Error("expected capZero=0, got " + capZero);
+}
+
+// EGM W3: paintServingMeta renders reachable gateway origin/v1 over remote HTTPS, not https://remote:8001
+const metaEl = { textContent: "", title: "", children: [], appendChild(c) { this.children.push(c); } };
+const metaSandbox = {
+  Math, Number, Object, Array, String, Boolean, JSON,
+  $: (id) => (id === "sMeta" ? metaEl : null),
+  document: {
+    createElement: (tag) => ({
+      tag,
+      className: "",
+      textContent: "",
+      children: [],
+      appendChild(c) { this.children.push(c); },
+    }),
+    createTextNode: (t) => ({ textContent: t }),
+  },
+  location: { hostname: "remote.example", protocol: "https:", origin: "https://remote.example" },
+  lastState: {
+    supervisor: { actual_state: "READY", max_model_len: 32768 },
+    upstream: { up: true, port: 8001, max_model_len: 32768 },
+    server_uptime_s: 120,
+  },
+  ctx: 32768,
+  busyPhase: () => "",
+  fmt: (n) => String(n),
+  uptimeTxt: (s) => s + "s",
+  resolutionNote: () => "",
+};
+vm.createContext(metaSandbox);
+vm.runInContext(extractFn("paintServingMeta"), metaSandbox);
+metaSandbox.paintServingMeta();
+const rendered = metaEl.children.map((c) => c.children ? c.children.map((k) => k.textContent).join(" ") : c.textContent).join("|");
+if (!rendered.includes("https://remote.example/v1") || rendered.includes("remote.example:8001")) {
+  throw new Error("unexpected remote HTTPS serving meta: " + rendered);
+}
+
 // M15/M16/M17/C1 static behavioral contracts on app.js
 for (const needle of [
   "X-Servedeck-CSRF",
@@ -1386,3 +1436,181 @@ console.log("NODE_FRONTEND_OK");
     )
     assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
     assert "NODE_FRONTEND_OK" in res.stdout
+
+
+# --------------------------------------------------------------------------- #
+# EGM Deep Review Rework Regressions (Blocker 1-2, Warning 1, Nit 1-2)
+# --------------------------------------------------------------------------- #
+
+
+def test_egm_b1_late_abort_cannot_stop_ready_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _mock_runtime_probes(monkeypatch)
+    cfg = _make_settings(tmp_path)
+    reg = _models.load(cfg.models_path)
+    rt = _app.build_runtime(cfg, registry=reg)
+
+    stop_calls: list[str] = []
+    captured_gen: list[int | None] = []
+    monkeypatch.setattr(_units, "start_transient", lambda unit, argv, env, **kw: None)
+    monkeypatch.setattr(_units, "gone", lambda unit, **kw: False)
+    monkeypatch.setattr(
+        _units,
+        "stop",
+        lambda unit, **kw: (stop_calls.append(unit), None)[1],
+    )
+    monkeypatch.setattr(_units, "journal_since", lambda unit, since, run=None: [])
+    monkeypatch.setattr(_units, "journal_tail", lambda unit, n=40, run=None: [])
+
+    class _FakeStream:
+        def poll_lines(self, timeout_s: float = 0.0):
+            return []
+
+        def drain_remaining(self):
+            return []
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(_units, "journal_follow", lambda unit, since, spawn=None: _FakeStream())
+
+    def _probe_ready(port: int, timeout_s: float = 1.0):
+        captured_gen.append(rt.control.boot_generation("alpha"))
+        return ["Alpha-Model"]
+
+    rt.control._probe = _probe_ready
+    res = rt.control.start("alpha", util=0.80)
+    assert isinstance(res, _control.StartResult)
+    assert res.ready is True and res.aborted is False
+    assert captured_gen and captured_gen[0] is not None
+    gen = captured_gen[0]
+
+    # Generation is invalidated atomically on ready=True: late abort must NOT stop unit
+    assert rt.control.boot_generation("alpha") is None
+    assert "alpha" not in rt.control._aborted
+    assert rt.control.abort("alpha", stop_unit=True, generation=gen) is False
+    assert stop_calls == []
+
+    # Mirror race: if abort(stop_unit=False) linearizes before finish(True),
+    # start() honors the abort (ready=False, aborted=True) instead of reporting ready.
+    stop_calls.clear()
+
+    def _probe_raced_with_abort(port: int, timeout_s: float = 1.0):
+        g = rt.control.boot_generation("alpha")
+        assert g is not None
+        assert rt.control.abort("alpha", stop_unit=False, generation=g) is True
+        return ["Alpha-Model"]
+
+    rt.control._probe = _probe_raced_with_abort
+    res2 = rt.control.start("alpha", util=0.80)
+    assert isinstance(res2, _control.StartResult)
+    assert res2.ready is False and res2.aborted is True
+    assert stop_calls == ["sd-test-alpha"]
+
+
+def test_egm_b2_n1_n2_relogin_with_existing_session_and_index_csp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _mock_runtime_probes(monkeypatch)
+    token = "E" * 48
+    cfg = _make_settings(tmp_path, token=token)
+    app = _app.create_app(cfg, reconcile=False, poll=False)
+
+    with TestClient(app, base_url="http://127.0.0.1:8010") as client:
+        # Tab 1 JSON login -> acquires servedeck_session cookie
+        r1 = client.post(
+            "/api/auth/login",
+            json={"token": token},
+            headers={"Origin": "http://127.0.0.1:8010"},
+        )
+        assert r1.status_code == 200
+        old_sid = client.cookies.get("servedeck_session")
+        assert old_sid
+
+        # Re-posting JSON /api/auth/login while carrying existing session cookie (no X-Servedeck-CSRF)
+        # must succeed (200) and rotate/revoke the old session
+        r2 = client.post(
+            "/api/auth/login",
+            json={"token": token},
+            headers={"Origin": "http://127.0.0.1:8010"},
+        )
+        assert r2.status_code == 200
+        new_sid = client.cookies.get("servedeck_session")
+        assert new_sid and new_sid != old_sid
+        assert app.state.rt.sessions.get(old_sid) is None
+
+        # Tab 2 HTML form POST /api/auth/login while carrying existing session cookie (uses login CSRF cookie,
+        # not X-Servedeck-CSRF header) must succeed with 303 redirect
+        login_csrf = "L" * 32
+        client.cookies.set("servedeck_login_csrf", login_csrf)
+        r3 = client.post(
+            "/api/auth/login",
+            data={"token": token, "csrf_token": login_csrf},
+            headers={"Origin": "http://127.0.0.1:8010"},
+            follow_redirects=False,
+        )
+        assert r3.status_code == 303
+        assert r3.headers["location"] == "/"
+
+        # Nit 1: GET /index.html also carries _DASHBOARD_CSP
+        r_idx = client.get("/index.html", headers={"Accept": "text/html"})
+        assert r_idx.status_code == 200
+        assert "content-security-policy" in r_idx.headers
+
+        # Nit 2: logout clears __Host-servedeck_session with Secure=True even on HTTP
+        sess_csrf = client.get("/api/auth/session").json()["csrf_token"]
+        r_out = client.post(
+            "/api/auth/logout",
+            headers={
+                "Origin": "http://127.0.0.1:8010",
+                "X-Servedeck-CSRF": sess_csrf,
+            },
+        )
+        assert r_out.status_code == 200
+        host_del = [
+            hdr for hdr in r_out.headers.get_list("set-cookie")
+            if hdr.startswith("__Host-servedeck_session=")
+        ]
+        assert host_del and "Secure" in host_del[0]
+
+
+def test_egm_w1_tier1_resolve_inputs_downgrades_trust_on_kv_fallback(tmp_path: Path) -> None:
+    snap = tmp_path / "models--org--llama" / "snapshots" / "rev1"
+    snap.mkdir(parents=True)
+    (snap / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "llama",
+                "architectures": ["LlamaForCausalLM"],
+                "num_hidden_layers": 32,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+                "torch_dtype": "bfloat16",
+                "max_position_embeddings": 32768,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (snap / "model.safetensors").write_bytes(b"\x00" * 1024)
+    refs = tmp_path / "models--org--llama" / "refs"
+    refs.mkdir(parents=True)
+    (refs / "main").write_text("rev1", encoding="utf-8")
+
+    # Exact ctx observation has weights_gib but no kv_tokens/kv_gib -> kv falls back to kvcalc estimate
+    obs = {
+        "repo_id": "org/llama",
+        "backend": "stock",
+        "inputs": {"max_model_len": 32768, "util": 0.90, "kv_cache_dtype": "auto"},
+        "measured": {"weights_gib": 20.0, "kv_tokens": None, "kv_gib": None, "overhead_gib": 4.5},
+    }
+    res = _discovery.resolve_inputs(
+        "org/llama",
+        util=0.90,
+        ctx=32768,
+        observations=[obs],
+        hub_dir=tmp_path,
+    )
+    assert res.weights_source == "measured"
+    assert res.kv_source == "estimated"
+    assert res.trust == "estimated"

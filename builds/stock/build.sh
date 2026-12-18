@@ -71,7 +71,7 @@ echo
 echo "# 3. lib64 + libcudart.so shims -- see MANIFEST.toml [cuda].lib64_shim"
 echo "#    and docs/models/qwen27b.md. Create both defensively so FlashInfer's"
 echo "#    boot-time JIT links cleanly (-L\$CUDA_HOME/lib64 -lcudart)."
-run "CU_LIB=\$(find \"$TARGET_DIR\" -path '*/nvidia/cu13/lib' -maxdepth 6 -type d | head -1); [ -n \"\$CU_LIB\" ] || { echo 'nvidia/cu13/lib not found' >&2; exit 1; }; CU=\$(dirname \"\$CU_LIB\"); [ -e \"\$CU/lib64\" ] || ln -sfn lib \"\$CU/lib64\"; [ -e \"\$CU_LIB/libcudart.so\" ] || [ ! -e \"\$CU_LIB/libcudart.so.13\" ] || ln -sfn libcudart.so.13 \"\$CU_LIB/libcudart.so\""
+run "CU_LIB=\$(find \"$TARGET_DIR\" -maxdepth 6 -path '*/nvidia/cu13/lib' -type d | head -1); [ -n \"\$CU_LIB\" ] || { echo 'nvidia/cu13/lib not found' >&2; exit 1; }; CU=\$(dirname \"\$CU_LIB\"); [ -e \"\$CU/lib64\" ] || ln -sfn lib \"\$CU/lib64\"; [ -e \"\$CU_LIB/libcudart.so\" ] || [ ! -e \"\$CU_LIB/libcudart.so.13\" ] || ln -sfn libcudart.so.13 \"\$CU_LIB/libcudart.so\""
 echo
 echo "# 3b. Optional prebuilt FlashInfer JIT kernels (avoids boot-time nvcc"
 echo "#     mismatch on cu130 wheel installs; see docs/models/qwen27b.md):"

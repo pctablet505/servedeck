@@ -767,6 +767,12 @@ class Control:
         with self._boot_gen_lock:
             return self._boot_gen.get(key) if key in self._booting else None
 
+    def _clear_boot_state(self, key: str) -> None:
+        """Clear booting membership and generation atomically."""
+        with self._boot_gen_lock:
+            self._booting.discard(key)
+            self._boot_gen.pop(key, None)
+
     def offload_witnesses(self, live: Sequence[LiveModel] | None = None) -> list[int] | None:
         """The pids that must be visible before a buffer counts as orphaned.
 
@@ -1223,208 +1229,197 @@ class Control:
         if spec is None:
             return Refusal(reason="unknown_model", message=f"no model {key!r} in the registry", key=key)
 
-        if key not in self._booting:
-            self._aborted.discard(key)
-            self._abort_all = False
-            with self._boot_gen_lock:
+        with self._boot_gen_lock:
+            if key not in self._booting:
+                self._aborted.discard(key)
+                self._abort_all = False
                 self._boot_gen_counter += 1
                 self._boot_gen[key] = self._boot_gen_counter
-        self._booting.add(key)
+            self._booting.add(key)
 
-        # A buffer leaked by a crashed or killed engine would otherwise hold
-        # host RAM this boot's own offload buffer needs.
-        self.reap_offload()
-
-        unit = self.unit_for(key)
-        current = self.live()
-        for model in current:
-            if model.key == key:
-                self._booting.discard(key)
-                return Refusal(
-                    reason="already_live",
-                    message=f"{unit} already exists ({model.state}/{model.sub_state}); "
-                    f"stop it first if you mean to relaunch",
-                    key=key,
-                    live_key=key,
-                )
-        if spec.slot == "main":
-            holder = self.live_main(current)
-            if holder is not None:
-                self._booting.discard(key)
-                return Refusal(
-                    reason="main_slot_busy",
-                    message=(
-                        f"the main slot is held by {holder.key} ({holder.unit}); "
-                        f"use switch({key!r}) to replace it"
-                    ),
-                    key=key,
-                    live_key=holder.key,
-                )
-
-        if util is not None and isinstance(util, bool):
-            self._booting.discard(key)
-            return Refusal(
-                reason="not_enough_vram",
-                message=f"requested utilisation {util!r} must be a number in (0, 1]",
-                key=key,
-            )
         try:
-            requested_util = None if util is None else float(util)
-        except (TypeError, ValueError):
-            self._booting.discard(key)
-            return Refusal(
-                reason="not_enough_vram",
-                message=f"requested utilisation {util!r} must be a number in (0, 1]",
-                key=key,
-            )
-        computed = self.compute_util(spec, requested_util=requested_util)
-        if isinstance(computed, Refusal):
-            self._booting.discard(key)
-            return computed
-        if requested_util is not None:
-            baseline = self.compute_util(spec)
-            if not isinstance(baseline, Refusal) and computed != baseline:
-                log.info("%s: launching at util %.2f (operator override; default %.2f)", key, computed, baseline)
-        util = computed
+            # A buffer leaked by a crashed or killed engine would otherwise hold
+            # host RAM this boot's own offload buffer needs.
+            self.reap_offload()
 
-        argv = apply_argv_overrides(list(spec.render_argv(util, spec.port)), argv_overrides)
-        kv_bpt = getattr(spec, "kv_cache_bytes_per_token", None)
-        if (
-            kv_bpt
-            and argv_overrides
-            and "--max-model-len" in argv_overrides
-            and "--kv-cache-memory-bytes" not in argv_overrides
-        ):
-            eff_ctx = _argv_int(argv, "--max-model-len")
-            if eff_ctx and eff_ctx > 0:
-                argv = apply_argv_overrides(
-                    argv, {"--kv-cache-memory-bytes": str(eff_ctx * int(kv_bpt))}
-                )
-        env = dict(spec.render_env())
-        env.setdefault("PATH", f"{spec.venv_bin}:/usr/local/bin:/usr/bin:/bin")
+            unit = self.unit_for(key)
+            current = self.live()
+            for model in current:
+                if model.key == key:
+                    return Refusal(
+                        reason="already_live",
+                        message=f"{unit} already exists ({model.state}/{model.sub_state}); "
+                        f"stop it first if you mean to relaunch",
+                        key=key,
+                        live_key=key,
+                    )
+            if spec.slot == "main":
+                holder = self.live_main(current)
+                if holder is not None:
+                    return Refusal(
+                        reason="main_slot_busy",
+                        message=(
+                            f"the main slot is held by {holder.key} ({holder.unit}); "
+                            f"use switch({key!r}) to replace it"
+                        ),
+                        key=key,
+                        live_key=holder.key,
+                    )
 
-        # Fail closed. If the manager's environment cannot be enumerated there
-        # is no way to know what to redact, and starting anyway would hand the
-        # model every ambient credential — the exact outcome this exists to
-        # prevent. Refusing is loud; leaking is silent.
-        try:
-            unset_env = self.secret_env_names(keep=env)
-        except UnitError as exc:
-            self._booting.discard(key)
-            return Refusal(
-                reason="env_scan_failed",
-                message=(
-                    f"could not read the user manager's environment ({exc}); refusing to "
-                    f"start {key} rather than hand it whatever credentials are in it"
-                ),
-                key=key,
-            )
-        if unset_env:
-            log.info(
-                "%s: unsetting %d inherited variable(s) for the model: %s",
-                unit,
-                len(unset_env),
-                ", ".join(unset_env),  # names only; values are never read
-            )
-
-        # --- preflight: refusals that cost a second instead of a model outage --
-        #
-        # Everything below was learned the expensive way and then lost in the
-        # port from the shell launchers (2026-09-18 audit).
-
-        # Host RAM. No swap on this box and pinned pages cannot be reclaimed,
-        # so overshooting is an OOM kill of the desktop, not a slowdown; one
-        # happened on 2026-08-28. serve-opt.sh refused to launch below
-        # CPU_OFFLOAD_GB + 30 and servedeck had no equivalent.
-        need_ram = getattr(spec, "host_ram_gib", None)
-        if need_ram:
-            have = self._mem_available_gib()
-            if have is not None and have < need_ram:
-                self._booting.discard(key)
+            if util is not None and isinstance(util, bool):
                 return Refusal(
-                    reason="not_enough_host_ram",
+                    reason="not_enough_vram",
+                    message=f"requested utilisation {util!r} must be a number in (0, 1]",
+                    key=key,
+                )
+            try:
+                requested_util = None if util is None else float(util)
+            except (TypeError, ValueError):
+                return Refusal(
+                    reason="not_enough_vram",
+                    message=f"requested utilisation {util!r} must be a number in (0, 1]",
+                    key=key,
+                )
+            computed = self.compute_util(spec, requested_util=requested_util)
+            if isinstance(computed, Refusal):
+                return computed
+            if requested_util is not None:
+                baseline = self.compute_util(spec)
+                if not isinstance(baseline, Refusal) and computed != baseline:
+                    log.info("%s: launching at util %.2f (operator override; default %.2f)", key, computed, baseline)
+            util = computed
+
+            argv = apply_argv_overrides(list(spec.render_argv(util, spec.port)), argv_overrides)
+            kv_bpt = getattr(spec, "kv_cache_bytes_per_token", None)
+            if (
+                kv_bpt
+                and argv_overrides
+                and "--max-model-len" in argv_overrides
+                and "--kv-cache-memory-bytes" not in argv_overrides
+            ):
+                eff_ctx = _argv_int(argv, "--max-model-len")
+                if eff_ctx and eff_ctx > 0:
+                    argv = apply_argv_overrides(
+                        argv, {"--kv-cache-memory-bytes": str(eff_ctx * int(kv_bpt))}
+                    )
+            env = dict(spec.render_env())
+            env.setdefault("PATH", f"{spec.venv_bin}:/usr/local/bin:/usr/bin:/bin")
+
+            # Fail closed. If the manager's environment cannot be enumerated there
+            # is no way to know what to redact, and starting anyway would hand the
+            # model every ambient credential — the exact outcome this exists to
+            # prevent. Refusing is loud; leaking is silent.
+            try:
+                unset_env = self.secret_env_names(keep=env)
+            except UnitError as exc:
+                return Refusal(
+                    reason="env_scan_failed",
                     message=(
-                        f"{key} needs about {need_ram} GiB of host RAM (its pinned host-side "
-                        f"caches plus the loader's transient copies) and only {have:.0f} GiB is "
-                        f"available. There is no swap on this box, so starting anyway risks an "
-                        f"OOM kill of the session rather than a slow launch"
+                        f"could not read the user manager's environment ({exc}); refusing to "
+                        f"start {key} rather than hand it whatever credentials are in it"
                     ),
                     key=key,
                 )
+            if unset_env:
+                log.info(
+                    "%s: unsetting %d inherited variable(s) for the model: %s",
+                    unit,
+                    len(unset_env),
+                    ", ".join(unset_env),  # names only; values are never read
+                )
 
-        # Two host-memory offloads at once. The page can add
-        # --kv-offloading-size to any model; on one that already parks its
-        # experts in host RAM via --cpu-offload-gb, the two add up to more
-        # than the box has.
-        if _has_argv_flag(argv, "--cpu-offload-gb") and _has_argv_flag(argv, "--kv-offloading-size"):
-            self._booting.discard(key)
-            return Refusal(
-                reason="conflicting_offload",
-                message=(
-                    f"{key} already offloads to host RAM with --cpu-offload-gb; adding "
-                    f"--kv-offloading-size on top of it double-books memory this box "
-                    f"does not have"
-                ),
-                key=key,
-            )
+            # --- preflight: refusals that cost a second instead of a model outage --
+            #
+            # Everything below was learned the expensive way and then lost in the
+            # port from the shell launchers (2026-09-18 audit).
 
-        # The port. Without this, a switch stops the running model, waits for
-        # VRAM, loads a 90 GiB engine for minutes and only then fails to bind
-        # — leaving the card empty and every client on a 503. Registry ports
-        # get squatted by unrelated projects on this box (:8002 and :8003 by
-        # cvi-scratch servers, repeatedly).
-        holder_pid = self._listener_pid(spec.port)
-        if holder_pid is not None:
-            self._booting.discard(key)
-            return Refusal(
-                reason="port_busy",
-                message=(
-                    f"port {spec.port} is already held by pid {holder_pid} "
-                    f"({_cmdline_of(holder_pid) or 'unknown process'}), so {key} could not "
-                    f"bind it. Stop that process, or change this model's port in models.toml"
-                ),
-                key=key,
-            )
+            # Host RAM. No swap on this box and pinned pages cannot be reclaimed,
+            # so overshooting is an OOM kill of the desktop, not a slowdown; one
+            # happened on 2026-08-28. serve-opt.sh refused to launch below
+            # CPU_OFFLOAD_GB + 30 and servedeck had no equivalent.
+            need_ram = getattr(spec, "host_ram_gib", None)
+            if need_ram:
+                have = self._mem_available_gib()
+                if have is not None and have < need_ram:
+                    return Refusal(
+                        reason="not_enough_host_ram",
+                        message=(
+                            f"{key} needs about {need_ram} GiB of host RAM (its pinned host-side "
+                            f"caches plus the loader's transient copies) and only {have:.0f} GiB is "
+                            f"available. There is no swap on this box, so starting anyway risks an "
+                            f"OOM kill of the session rather than a slow launch"
+                        ),
+                        key=key,
+                    )
 
-        if self._take_abort(key):
-            self._booting.discard(key)
-            return StartResult(
-                key=key,
-                unit=unit,
-                ready=False,
-                elapsed_s=0.0,
-                markers=[],
-                failure=f"boot of {key} was cancelled by operator",
-                aborted=True,
-                journal=[],
-                util=util,
-                argv=argv,
-            )
+            # Two host-memory offloads at once. The page can add
+            # --kv-offloading-size to any model; on one that already parks its
+            # experts in host RAM via --cpu-offload-gb, the two add up to more
+            # than the box has.
+            if _has_argv_flag(argv, "--cpu-offload-gb") and _has_argv_flag(argv, "--kv-offloading-size"):
+                return Refusal(
+                    reason="conflicting_offload",
+                    message=(
+                        f"{key} already offloads to host RAM with --cpu-offload-gb; adding "
+                        f"--kv-offloading-size on top of it double-books memory this box "
+                        f"does not have"
+                    ),
+                    key=key,
+                )
 
-        # Start the follower BEFORE the unit, from a timestamp a couple of
-        # seconds in the past: journalctl --since has one-second granularity,
-        # so anchoring at "now" can drop the first lines of a fast boot. Seeing
-        # a line twice is free; missing "Loading weights took" is not.
-        since = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 2))
-        started_at = self._clock()
-        try:
-            units.start_transient(
-                unit,
-                argv,
-                env,
-                cwd=str(Path(spec.venv_bin).parent),
-                restart=restart,
-                restart_sec=restart_sec,
-                timeout_stop_sec=timeout_stop_sec,
-                description=f"servedeck model {spec.id} ({key})",
-                unset_env=unset_env,
-                run=self._run,
-            )
-        except UnitError as exc:
-            self._booting.discard(key)
-            return Refusal(reason="start_failed", message=str(exc), key=key)
+            # The port. Without this, a switch stops the running model, waits for
+            # VRAM, loads a 90 GiB engine for minutes and only then fails to bind
+            # — leaving the card empty and every client on a 503. Registry ports
+            # get squatted by unrelated projects on this box (:8002 and :8003 by
+            # cvi-scratch servers, repeatedly).
+            holder_pid = self._listener_pid(spec.port)
+            if holder_pid is not None:
+                return Refusal(
+                    reason="port_busy",
+                    message=(
+                        f"port {spec.port} is already held by pid {holder_pid} "
+                        f"({_cmdline_of(holder_pid) or 'unknown process'}), so {key} could not "
+                        f"bind it. Stop that process, or change this model's port in models.toml"
+                    ),
+                    key=key,
+                )
 
-        try:
+            if self._take_abort(key):
+                return StartResult(
+                    key=key,
+                    unit=unit,
+                    ready=False,
+                    elapsed_s=0.0,
+                    markers=[],
+                    failure=f"boot of {key} was cancelled by operator",
+                    aborted=True,
+                    journal=[],
+                    util=util,
+                    argv=argv,
+                )
+
+            # Start the follower BEFORE the unit, from a timestamp a couple of
+            # seconds in the past: journalctl --since has one-second granularity,
+            # so anchoring at "now" can drop the first lines of a fast boot. Seeing
+            # a line twice is free; missing "Loading weights took" is not.
+            since = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 2))
+            started_at = self._clock()
+            try:
+                units.start_transient(
+                    unit,
+                    argv,
+                    env,
+                    cwd=str(Path(spec.venv_bin).parent),
+                    restart=restart,
+                    restart_sec=restart_sec,
+                    timeout_stop_sec=timeout_stop_sec,
+                    description=f"servedeck model {spec.id} ({key})",
+                    unset_env=unset_env,
+                    run=self._run,
+                )
+            except UnitError as exc:
+                return Refusal(reason="start_failed", message=str(exc), key=key)
+
             result = self.wait_ready(
                 key,
                 timeout_s=timeout_s,
@@ -1433,7 +1428,7 @@ class Control:
                 started_at=started_at,
             )
         finally:
-            self._booting.discard(key)
+            self._clear_boot_state(key)
         result = replace(result, util=util, argv=argv)
         if result.ready:
             # Measure this boot before anything else. `append_observation`'s
@@ -1532,7 +1527,25 @@ class Control:
             )
 
         def finish(ready: bool, failure: str | None, aborted: bool = False) -> StartResult:
-            if not ready and not aborted and self._take_abort(key):
+            if ready:
+                with self._boot_gen_lock:
+                    if self._abort_pending(key):
+                        # Operator abort linearized before readiness: honor the
+                        # cancel so we never declare ready while a background
+                        # abort(..., stop_unit=True) stops the unit.
+                        ready = False
+                        failure = f"boot of {key} was cancelled by operator"
+                        aborted = True
+                    else:
+                        # Atomically transition booting -> serving: clear
+                        # _booting and _boot_gen so any late abort with the
+                        # old generation sees the boot already completed.
+                        self._booting.discard(key)
+                        self._boot_gen.pop(key, None)
+                        self._aborted.discard(key)
+                if aborted:
+                    self._take_abort(key)
+            elif not aborted and self._take_abort(key):
                 # The abort's own unit stop can be what this wait saw first (the
                 # unit vanished or failed before the next look at the flag).
                 # It is still the operator's cancel, not a failed boot.
@@ -1715,27 +1728,20 @@ class Control:
         """
         import contextlib
         if key is not None:
-            if generation is not None:
-                with self._boot_gen_lock:
-                    cur_gen = self._boot_gen.get(key)
-                if cur_gen != generation:
+            with self._boot_gen_lock:
+                if generation is not None and self._boot_gen.get(key) != generation:
                     return False
-                if not stop_unit and key not in self._booting:
-                    return False
-                targets = [key]
-                if key in self._booting:
-                    self._aborted.add(key)
-            else:
                 if key not in self._booting:
                     return False
                 self._aborted.add(key)
                 targets = [key]
         else:
-            if not self._booting:
-                return False
-            self._abort_all = True
-            self._aborted.update(self._booting)
-            targets = list(self._booting)
+            with self._boot_gen_lock:
+                if not self._booting:
+                    return False
+                self._abort_all = True
+                self._aborted.update(self._booting)
+                targets = list(self._booting)
         if stop_unit:
             for k in targets:
                 unit = self.unit_for(k)
@@ -1885,12 +1891,12 @@ class Control:
                 key=key,
             )
 
-        self._aborted.discard(key)
-        self._abort_all = False
         with self._boot_gen_lock:
+            self._aborted.discard(key)
+            self._abort_all = False
             self._boot_gen_counter += 1
             self._boot_gen[key] = self._boot_gen_counter
-        self._booting.add(key)
+            self._booting.add(key)
         try:
             holder = self.live_main()
             stopped: StopResult | None = None
@@ -2003,7 +2009,7 @@ class Control:
                 started=started,
             )
         finally:
-            self._booting.discard(key)
+            self._clear_boot_state(key)
 
     def restart_resident(
         self,
@@ -2027,12 +2033,12 @@ class Control:
                 key=key,
             )
 
-        self._aborted.discard(key)
-        self._abort_all = False
         with self._boot_gen_lock:
+            self._aborted.discard(key)
+            self._abort_all = False
             self._boot_gen_counter += 1
             self._boot_gen[key] = self._boot_gen_counter
-        self._booting.add(key)
+            self._booting.add(key)
         try:
             stopped = self.stop(key, forget_intent=False)
             if isinstance(stopped, Refusal):
@@ -2110,7 +2116,7 @@ class Control:
                 started=started,
             )
         finally:
-            self._booting.discard(key)
+            self._clear_boot_state(key)
 
     def _wait_for_release(
         self,

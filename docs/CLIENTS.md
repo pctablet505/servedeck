@@ -230,7 +230,7 @@ What the gateway does not speak today: **`/v1/embeddings` from a chat model** â€
 forwarded and the engine 404s `{"detail":"Not Found"}`, because a generation model registers no
 embeddings route (verified live 2026-09-18). The pooling models in `models.toml` are the
 knowledge base's `Qwen3-Embedding-8B` (`kb-emb-qwen3-8b`, on :8021) and `Qwen3-Reranker-4B`
-(`kb-rr-qwen3-4b`, on :8022), started on demand and excluded from chat client configs by
+(`kb-rr-qwen3-4b`, on :8029), started on demand and excluded from chat client configs by
 `servedeck wire`; the gateway forwards `/v1/embeddings`, `/v1/rerank`, `/rerank`, `/v1/score`,
 and `/score` to whichever pooling model matches the requested `model`. **`/v1/messages`
 exists but is undocumented and unverified** â€” the engine registers it (with

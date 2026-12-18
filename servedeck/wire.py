@@ -120,22 +120,6 @@ _VSCODE_OWNED_NAMES = frozenset({_VSCODE_GROUP_NAME, "local_llm"})
 _DEFAULT_MAX_OUTPUT_TOKENS = 4096
 
 
-#: ``--convert`` values with which vLLM serves a generation checkpoint as a pooling model.
-_POOLING_CONVERTS = frozenset({"embed", "classify", "reward"})
-
-
-def _flag_value(flags: tuple[str, ...], name: str) -> str | None:
-    """The value ``flags`` give to ``name``, written ``name value`` or ``name=value``; the last one wins, as in argparse.
-    None when the flag is absent."""
-    value = None
-    for i, arg in enumerate(flags):
-        if arg == name and i + 1 < len(flags):
-            value = flags[i + 1]
-        elif arg.startswith(name + "="):
-            value = arg[len(name) + 1:]
-    return value
-
-
 def _chats(m: _models.Model) -> bool:
     """Whether a client can chat with the model. Pooling models (embedders,
     classifiers, reward models, rerankers configured via ``--runner pooling``,

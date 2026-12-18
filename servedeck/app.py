@@ -1656,7 +1656,8 @@ def _set_session_cookie(response: Response, request: Request, raw_sid: str) -> N
 def _clear_session_cookies(response: Response, request: Request) -> None:
     https = _is_https_request(request)
     response.delete_cookie(_SESSION_COOKIE_HTTP, path="/")
-    response.delete_cookie(_SESSION_COOKIE_HTTPS, path="/", secure=https)
+    # RFC 6265bis: __Host- cookies must always carry Secure=True.
+    response.delete_cookie(_SESSION_COOKIE_HTTPS, path="/", secure=True)
     response.delete_cookie(_LOGIN_CSRF_COOKIE, path="/", secure=https)
 
 
@@ -1796,8 +1797,14 @@ def _make_security_guard(rt: Runtime, *, allow_test_host: bool) -> Callable[[Req
                 return _unauthorized_response()
 
             # Cookie-authenticated unsafe requests MUST carry a valid CSRF token
-            # in addition to passing _same_origin_only.
-            if request.state.auth_method == "session" and method in _UNSAFE_METHODS:
+            # in addition to passing _same_origin_only. Exempt /api/auth/login
+            # itself: form logins validate _LOGIN_CSRF_COOKIE in auth_login(),
+            # and JSON logins validate the shared API token in the body.
+            if (
+                request.state.auth_method == "session"
+                and method in _UNSAFE_METHODS
+                and path != "/api/auth/login"
+            ):
                 got_csrf = request.headers.get("x-servedeck-csrf", "")
                 expected_csrf = request.state.csrf_token or ""
                 if not got_csrf or not hmac.compare_digest(got_csrf, expected_csrf):
@@ -1811,7 +1818,7 @@ def _make_security_guard(rt: Runtime, *, allow_test_host: bool) -> Callable[[Req
             )
 
         response = await call_next(request)
-        csp = _DASHBOARD_CSP if (method == "GET" and path == "/") else None
+        csp = _DASHBOARD_CSP if (method == "GET" and path in ("/", "/index.html")) else None
         return _apply_security_headers(response, csp=csp)
 
     return _security_guard
@@ -2499,6 +2506,8 @@ def _register_api(app: FastAPI, rt: Runtime) -> None:
             )
 
         rt.sessions.clear_failures(client_key)
+        # Rotate cleanly: revoke any prior session cookie carried on re-login.
+        rt.sessions.revoke(_session_cookie_from(request))
         raw_sid, sess = rt.sessions.create()
         resp: Response
         if is_json:

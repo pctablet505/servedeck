@@ -797,6 +797,14 @@ def resolve_inputs(
         if overhead_gib is None:
             overhead_gib = _latest_measured(variant_obs, "overhead_gib")
         kv_rate, kv_src, matched = _fallback_kv(exact, variant_obs)
+        if weights_source == "unknown":
+            tier1_trust: Trust = "unknown"
+        elif weights_source == "measured" and kv_src == "measured":
+            tier1_trust = "measured"
+        elif weights_source == "measured" and kv_src == "measured_other_ctx":
+            tier1_trust = "measured_other_ctx"
+        else:
+            tier1_trust = "estimated"
         return ResolvedInputs(
             repo_id=repo_id,
             backend=backend,
@@ -806,7 +814,7 @@ def resolve_inputs(
             weights_source=weights_source,
             kv_kib_per_token=kv_rate,
             kv_source=kv_src,
-            trust="measured" if weights_source == "measured" else ("unknown" if weights_source == "unknown" else "estimated"),
+            trust=tier1_trust,
             overhead_gib=overhead_gib,
             model_max_ctx=model_max_ctx,
             model_type=model_type,
