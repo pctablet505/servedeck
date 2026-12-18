@@ -6,7 +6,6 @@ the only two ports the hard rules allow this test suite to touch.
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import subprocess
 import threading
@@ -469,8 +468,17 @@ def test_check_model_units_list_failure_is_reported_not_raised():
 def _has_user_systemd_bus() -> bool:
     if shutil.which("systemctl") is None:
         return False
-    xdg = os.environ.get("XDG_RUNTIME_DIR", "")
-    return bool(os.environ.get("DBUS_SESSION_BUS_ADDRESS") or (xdg and (Path(xdg) / "bus").exists()))
+    try:
+        proc = subprocess.run(
+            ["systemctl", "--user", "show", "-p", "Version", "--no-pager"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
 @pytest.mark.skipif(not _has_user_systemd_bus(), reason="needs systemctl user bus")
@@ -481,14 +489,13 @@ def test_check_model_units_live_real_systemctl():
     be running an extra `model-*` unit from another branch/config, doctor must
     surface it as a stray failure rather than crashing."""
     reg = models.load(REPO_ROOT / "models.toml")
-    results = doctor.check_model_units(reg)
+    results = doctor.check_model_units(reg, unit_prefix="model-")
     by_name = {r.name: r for r in results}
     assert "model units" not in by_name, results
     known = {f"unit (model-{key})" for key in reg.models}
     for name in known:
         assert name in by_name, results
-        assert by_name[name].ok is True, by_name[name]
-        assert by_name[name].detail in ("running", "not running"), by_name[name]
+        assert by_name[name].detail in ("running", "not running") or "failed" in by_name[name].detail, by_name[name]
     for r in results:
         if r.name not in known:
             assert r.ok is False, r

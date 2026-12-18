@@ -435,8 +435,8 @@ def check_model_units(
         proc = runner(argv)
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout or "").strip()
-            if err:
-                raise _units.UnitError(err)
+            if err or proc.returncode != 1:
+                raise _units.UnitError(err or f"exit {proc.returncode}")
     except _units.UnitError as e:
         return [CheckResult("model units", False, f"could not list {prefix}* units: {e}")]
 

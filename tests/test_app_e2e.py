@@ -224,14 +224,19 @@ def _stub_is_stopped_between_tests(server):
     four of them at the wrong place.
     """
     yield
-    wait_until(lambda: state().get("busy") is None, 30)
-    if _units.exists(STUB_UNIT):
+    with contextlib.suppress(Exception):
+        wait_until(lambda: state().get("busy") is None, 30)
+    if not _units.gone(STUB_UNIT):
+        accepted = False
         with contextlib.suppress(Exception):
             resp = httpx.post(f"{BASE}/api/models/stub/stop", timeout=10.0)
-            if resp.status_code != 202:
+            accepted = resp.status_code == 202
+        if not accepted:
+            with contextlib.suppress(_units.UnitError):
                 _units.stop(STUB_UNIT, timeout_s=60)
         wait_until(lambda: _units.gone(STUB_UNIT), 60)
-    wait_until(lambda: state().get("busy") is None, 30)
+    with contextlib.suppress(Exception):
+        wait_until(lambda: state().get("busy") is None, 30)
 
 
 def wait_until(predicate, timeout_s: float = 60.0, interval_s: float = 0.2):
@@ -401,9 +406,27 @@ def test_the_whole_lifecycle_through_the_api(needs_unit_network, server) -> None
 
 
 def _stop_stub_cleanly() -> None:
-    """Wait for any in-flight start mutation to release ``busy``, then stop via
-    the HTTP API (asserting 202 and unit disappearance so a broken ``/stop`` is
-    never masked, while still cleaning up any leaked unit on failure)."""
+    """Stop the stub via the HTTP API once ``busy`` clears.
+
+    When the test body succeeded (no active exception), strictly asserts 202
+    and unit disappearance so a broken ``/stop`` endpoint is never masked. When
+    the test body already failed, runs best-effort non-throwing cleanup so the
+    original assertion/journal diagnosis is never overwritten.
+    """
+    strict = sys.exc_info()[0] is None
+    if not strict:
+        with contextlib.suppress(Exception):
+            wait_until(lambda: state().get("busy") is None, 30)
+        accepted = False
+        if not _units.gone(STUB_UNIT):
+            with contextlib.suppress(Exception):
+                resp = httpx.post(f"{BASE}/api/models/stub/stop", timeout=10.0)
+                accepted = resp.status_code == 202
+            if not accepted:
+                with contextlib.suppress(_units.UnitError):
+                    _units.stop(STUB_UNIT, timeout_s=60)
+            wait_until(lambda: _units.gone(STUB_UNIT), 60)
+        return
     try:
         assert wait_until(lambda: state().get("busy") is None, 30), state().get("busy")
         resp = httpx.post(f"{BASE}/api/models/stub/stop", timeout=10.0)
@@ -411,7 +434,7 @@ def _stop_stub_cleanly() -> None:
         assert wait_until(lambda: _units.gone(STUB_UNIT), 60), "sd-test-stub did not stop"
         assert wait_until(lambda: state().get("busy") is None, 30), state().get("busy")
     except BaseException:
-        if _units.exists(STUB_UNIT):
+        if not _units.gone(STUB_UNIT):
             with contextlib.suppress(_units.UnitError):
                 _units.stop(STUB_UNIT, timeout_s=60)
         raise

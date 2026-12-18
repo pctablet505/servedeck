@@ -394,6 +394,12 @@ class Runtime:
     #: Incremented on every mutation start and completion so a background poll
     #: that started before a mutation cannot overwrite fresher liveness/state.
     mutation_epoch: int = 0
+    #: Epoch recorded whenever a mutation completes (including early abort or
+    #: exception); GET /api/state refreshes on demand if state_epoch lags it.
+    completed_mutation_epoch: int = 0
+    #: Mutation epoch at which `rt.state` was most recently built.
+    state_epoch: int = 0
+    _state_refresh_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     #: Monotonic id for each claimed mutation, plus any ids aborted before their
     #: worker thread even entered Control.start().
     active_mutation_id: int = 0
@@ -604,12 +610,7 @@ def _mixed_sentence(beside: dict[int, int], full_ctx: int) -> str | None:
     return "; ".join(parts)
 
 
-_UNSET: Any = object()
-
-
-async def build_state(
-    rt: Runtime, *, commit_live: bool = True, busy: Any = _UNSET
-) -> dict[str, Any]:
+async def build_state(rt: Runtime, *, commit_live: bool = True) -> dict[str, Any]:
     """The one JSON document the page renders from.
 
     Every field is either a registry fact, a systemd fact, or a number the
@@ -693,14 +694,13 @@ async def build_state(
             rt.registry.models[main_key], "--max-num-seqs"
         )
 
-    effective_busy = rt.busy if busy is _UNSET else busy
     state = {
         "generated_at": time.time(),
         "gateway_url": rt.settings.gateway_url,
         "unit_prefix": rt.settings.unit_prefix,
         "gpu": facts["gpu"],
         "desired": {"main": desired.main, "residents": list(desired.residents)},
-        "busy": effective_busy,
+        "busy": rt.busy,
         "models": model_rows,
         "unknown_units": unknown_units,
         "headroom": _headroom(
@@ -721,7 +721,7 @@ async def build_state(
                 registry=rt.registry,
                 state=state,
                 boot=rt.boot,
-                busy=effective_busy,
+                busy=rt.busy,
                 main_key=main_key,
                 main_ctx=main_ctx,
                 main_snapshot=main_snapshot,
@@ -847,6 +847,8 @@ async def _poll_loop(rt: Runtime) -> None:
         if epoch_before == rt.mutation_epoch or not rt.state:
             changed = _state_changed(rt.state, state)
             rt.state = state
+            if epoch_before >= rt.completed_mutation_epoch:
+                rt.state_epoch = epoch_before
             rt.first_state.set()
             if changed:
                 rt.hub.publish("state", state)
@@ -1094,6 +1096,7 @@ async def _reconcile_after_bind(
             finally:
                 rt.busy = None
                 rt.mutation_epoch += 1
+                rt.completed_mutation_epoch = rt.mutation_epoch
         return result
     finally:
         rt.reconcile_pending = False
@@ -1957,74 +1960,73 @@ async def _run_mutation(
     async with rt.lock:
         rt.mutation_epoch += 1
         rt.busy = {"action": action or label, "key": key, "label": label}
-        if mut_id in rt.aborted_mutations:
-            rt.aborted_mutations.discard(mut_id)
-            unit_name = f"{rt.settings.unit_prefix}{key}" if key else ""
-            _publish_result(
-                rt.hub,
-                label,
-                _control.StartResult(
-                    key=key,
-                    unit=unit_name,
-                    ready=False,
-                    elapsed_s=0.0,
-                    aborted=True,
-                    failure="aborted before launch",
-                ),
-                boot=rt.boot,
-            )
-            rt.busy = None
-            rt.mutation_epoch += 1
-            return
-        rt.hub.publish(
-            "notice",
-            {"level": "info", "reason": "started", "message": f"{label}: running", "key": key or None},
-        )
         try:
-            result = await asyncio.to_thread(work)
-        except Exception as exc:  # noqa: BLE001 - a failed mutation is a notice
-            log.exception("%s failed", label)
-            rt.boot.finish(failed=True)
-            post_err_state: dict[str, Any] | None = None
-            with contextlib.suppress(Exception):
-                post_err_state = await build_state(rt, busy=None)
-            rt.hub.publish(
-                "notice",
-                {
-                    "level": "error",
-                    "reason": "exception",
-                    "message": f"{label}: {type(exc).__name__}: {exc}",
-                    "key": key or None,
-                },
-            )
-            if post_err_state is not None:
-                rt.state = post_err_state
-                rt.hub.publish("state", post_err_state)
-            return
-        else:
-            # Refresh liveness and rebuild `/api/state` BEFORE announcing and
-            # clearing `busy` (with zero `await` between announce, state install,
-            # and busy clear): a client acting on the notice or polling
-            # `/api/state` once `busy` clears immediately sees post-mutation
-            # routes and state instead of stale pre-mutation rows.
-            rt.mutation_epoch += 1
-            with contextlib.suppress(Exception):
-                await asyncio.to_thread(rt.routes.refresh)
-            _finish_boot_for_result(result, rt.boot)
-            post_state: dict[str, Any] | None = None
-            with contextlib.suppress(Exception):
-                post_state = await build_state(rt, busy=None)
-            _publish_result(rt.hub, label, result, boot=None)
-            if post_state is not None:
-                rt.state = post_state
-                rt.hub.publish("state", post_state)
+            if mut_id in rt.aborted_mutations:
+                rt.aborted_mutations.discard(mut_id)
+                unit_name = f"{rt.settings.unit_prefix}{key}" if key else ""
+                _publish_result(
+                    rt.hub,
+                    label,
+                    _control.StartResult(
+                        key=key,
+                        unit=unit_name,
+                        ready=False,
+                        elapsed_s=0.0,
+                        aborted=True,
+                        failure="aborted before launch",
+                    ),
+                    boot=rt.boot,
+                )
+            else:
+                rt.hub.publish(
+                    "notice",
+                    {"level": "info", "reason": "started", "message": f"{label}: running", "key": key or None},
+                )
+                try:
+                    result = await asyncio.to_thread(work)
+                except Exception as exc:  # noqa: BLE001 - a failed mutation is a notice
+                    log.exception("%s failed", label)
+                    rt.mutation_epoch += 1
+                    with contextlib.suppress(Exception):
+                        await asyncio.to_thread(rt.routes.refresh)
+                    rt.boot.finish(failed=True)
+                    rt.hub.publish(
+                        "notice",
+                        {
+                            "level": "error",
+                            "reason": "exception",
+                            "message": f"{label}: {type(exc).__name__}: {exc}",
+                            "key": key or None,
+                        },
+                    )
+                else:
+                    # Refresh liveness BEFORE announcing: a client acts on the
+                    # notice at once, and the precheck and the gateway both
+                    # judge it by this snapshot. Announced first, a start sent
+                    # on "stopped" was refused 409 already_live by the unit just
+                    # stopped, and a request sent on "ready" got 503 "still
+                    # starting" (2026-10-18).
+                    rt.mutation_epoch += 1
+                    with contextlib.suppress(Exception):
+                        await asyncio.to_thread(rt.routes.refresh)
+                    _publish_result(rt.hub, label, result, boot=rt.boot)
         finally:
-            # `else` runs before `finally`, and the except branch publishes
-            # before returning, so every exit path has announced its outcome and
-            # installed fresh state by the time `busy` clears.
+            # Every exit path (early abort, exception, or normal result) has
+            # announced its outcome before `busy` clears, and marks
+            # `completed_mutation_epoch` so GET /api/state refreshes on demand
+            # if called before the post-lock rebuild completes.
             rt.aborted_mutations.discard(mut_id)
             rt.busy = None
             rt.mutation_epoch += 1
+            rt.completed_mutation_epoch = rt.mutation_epoch
+    epoch_after = rt.mutation_epoch
+    with contextlib.suppress(Exception):
+        state = await build_state(rt)
+        if epoch_after == rt.mutation_epoch:
+            rt.state = state
+            rt.state_epoch = epoch_after
+            rt.first_state.set()
+            rt.hub.publish("state", state)
 
 
 def _finish_boot_for_result(result: Any, boot: _legacy.BootTracker | None) -> None:
@@ -2570,9 +2572,16 @@ def _register_api(app: FastAPI, rt: Runtime) -> None:
 
     @app.get("/api/state")
     async def state() -> dict[str, Any]:
-        if not rt.state:
-            rt.state = await build_state(rt)
-            rt.first_state.set()
+        if not rt.state or rt.state_epoch < rt.completed_mutation_epoch:
+            async with rt._state_refresh_lock:
+                if not rt.state or rt.state_epoch < rt.completed_mutation_epoch:
+                    epoch_before = rt.mutation_epoch
+                    fresh = await build_state(rt)
+                    if epoch_before >= rt.completed_mutation_epoch or not rt.state:
+                        rt.state = fresh
+                        if epoch_before >= rt.completed_mutation_epoch:
+                            rt.state_epoch = epoch_before
+                        rt.first_state.set()
         if rt.state.get("busy") != rt.busy:
             return {**rt.state, "busy": rt.busy}
         return rt.state
@@ -2817,7 +2826,8 @@ async def _event_stream(rt: Runtime, request: Request) -> AsyncIterator[bytes]:
         if rt.hub.closed:
             return
         if rt.state:
-            yield _frame("state", rt.state)
+            snap = {**rt.state, "busy": rt.busy} if rt.state.get("busy") != rt.busy else rt.state
+            yield _frame("state", snap)
         for notice in rt.hub.recent_notices(50):
             # ``replay: true`` is not decoration. The page wants this backlog —
             # a page opened after a failure should still show the failure — but

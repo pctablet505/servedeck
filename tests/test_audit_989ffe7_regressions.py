@@ -1638,10 +1638,15 @@ def test_linux_doctor_check_model_units_uses_default_runner_when_run_is_none(
     assert by_name["unit (sd-test-alpha)"].ok is True
     assert by_name["unit (sd-test-alpha)"].detail == "running"
 
-    # Silent nonzero exit with empty stdout+stderr (older systemd glob no-match) -> empty, not error
+    # Silent nonzero exit=1 with empty stdout+stderr (older systemd glob no-match) -> empty, not error
     empty_rc1 = lambda argv: subprocess.CompletedProcess(list(argv), 1, "", "")
     rows_empty = _doctor.check_model_units(reg, run=empty_rc1, unit_prefix="sd-test-")
     assert all(r.ok and r.detail == "not running" for r in rows_empty), rows_empty
+
+    # Silent abnormal/signal nonzero exit (e.g. -9) -> fails closed
+    sigkill_rc = lambda argv: subprocess.CompletedProcess(list(argv), -9, "", "")
+    rows_sig = _doctor.check_model_units(reg, run=sigkill_rc, unit_prefix="sd-test-")
+    assert len(rows_sig) == 1 and rows_sig[0].ok is False and "exit -9" in rows_sig[0].detail
 
     # Non-empty stderr nonzero exit -> reported as failure, not raised
     err_rc1 = lambda argv: subprocess.CompletedProcess(list(argv), 1, "", "Failed to connect to bus")
@@ -1694,62 +1699,65 @@ def test_linux_discovery_resolve_inputs_type_hints_resolve() -> None:
     assert hints["discovered"] == (list[_discovery.ModelEntry] | None)
 
 
-def test_linux_state_reflects_live_busy_and_refreshes_before_busy_clears(
+def test_linux_state_reflects_live_busy_and_refreshes_stale_post_mutation_state(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """`/api/state` must expose live `rt.busy` immediately after `_claim()`, and
-    `_run_mutation` must install the refreshed post-mutation `rt.state` BEFORE
-    clearing `rt.busy` so a subsequent caller never reads stale pre-stop state."""
+    refresh on demand whenever `rt.state_epoch < rt.completed_mutation_epoch` so
+    callers acting right after a mutation (including early-abort) never read
+    stale pre-mutation state while `rt.busy` clears immediately."""
     _mock_runtime_probes(monkeypatch)
     token = "T" * 48
-    cfg = _make_settings(tmp_path, host="127.0.0.1", port=8010, token=token)
-    app = _app.create_app(cfg, reconcile=False, poll=False)
-    rt = app.state.rt
+    headers = {"Authorization": f"Bearer {token}"}
 
     # 1. `/api/state` overlays live `rt.busy` immediately after `_claim()`
-    rt.state = {"models": [{"key": "alpha", "live": True, "ready": True}], "busy": None}
-    _app._claim(rt, "stop", "alpha", "stop alpha")
-    with TestClient(app, base_url="http://127.0.0.1:8010") as client:
-        resp = client.get("/api/state", headers={"Authorization": f"Bearer {token}"})
+    cfg1 = _make_settings(tmp_path / "c1", host="127.0.0.1", port=8010, token=token)
+    app1 = _app.create_app(cfg1, reconcile=False, poll=False)
+    rt1 = app1.state.rt
+    rt1.state = {"models": [{"key": "alpha", "live": True, "ready": True}], "busy": None}
+    _app._claim(rt1, "stop", "alpha", "stop alpha")
+    with TestClient(app1, base_url="http://127.0.0.1:8010") as client:
+        resp = client.get("/api/state", headers=headers)
         assert resp.status_code == 200
-        doc = resp.json()
-        assert doc["busy"] == {"action": "stop", "key": "alpha", "label": "stop alpha"}
+        assert resp.json()["busy"] == {"action": "stop", "key": "alpha", "label": "stop alpha"}
 
-    # 2. When `_run_mutation` finishes `rt.lock` and clears `rt.busy`, `rt.state`
-    # must ALREADY reflect post-mutation liveness (not still `live=True` while
-    # `build_state` runs outside the lock).
-    rt.busy = None
-    rt.state = {"models": [{"key": "alpha", "live": True, "ready": True}], "busy": None}
-    state_when_lock_released: list[dict[str, Any]] = []
+    # 2. After a completed mutation, GET /api/state refreshes on demand even if
+    # the cached `rt.state` is still pre-stop (`live=True`) and a second mutation
+    # has already claimed `rt.busy`.
+    cfg2 = _make_settings(tmp_path / "c2", host="127.0.0.1", port=8010, token=token)
+    app2 = _app.create_app(cfg2, reconcile=False, poll=False)
+    rt2 = app2.state.rt
+    rt2.state = {"models": [{"key": "alpha", "live": True, "ready": True}], "busy": None}
+    rt2.state_epoch = 0
+    rt2.mutation_epoch = 3
+    rt2.completed_mutation_epoch = 3
+    _app._claim(rt2, "start", "alpha", "start alpha")
+    with TestClient(app2, base_url="http://127.0.0.1:8010") as client:
+        resp2 = client.get("/api/state", headers=headers)
+        assert resp2.status_code == 200
+        doc2 = resp2.json()
+        alpha_row = next(m for m in doc2["models"] if m["key"] == "alpha")
+        assert alpha_row["live"] is False
+        assert doc2["busy"] == {"action": "start", "key": "alpha", "label": "start alpha"}
 
-    async def _run_and_probe() -> None:
-        orig_build = _app.build_state
+    # 3. Early-abort path in `_run_mutation` advances `completed_mutation_epoch`
+    # and publishes a clearing `"state"` event on the hub.
+    cfg3 = _make_settings(tmp_path / "c3", host="127.0.0.1", port=8010, token=token)
+    app3 = _app.create_app(cfg3, reconcile=False, poll=False)
+    rt3 = app3.state.rt
+    published: list[tuple[str, Any]] = []
+    orig_pub = rt3.hub.publish
+    rt3.hub.publish = lambda et, data: (published.append((et, data)), orig_pub(et, data))[-1]  # type: ignore[method-assign]
 
-        async def slow_build(runtime: Any, **kw: Any) -> dict[str, Any]:
-            await asyncio.sleep(0.05)
-            return await orig_build(runtime, **kw)
-
-        monkeypatch.setattr(_app, "build_state", slow_build)
-        mut_id = _app._claim(rt, "stop", "alpha", "stop alpha")
-        task = asyncio.create_task(
-            _app._run_mutation(
-                rt,
-                "stop alpha",
-                lambda: _control.StopResult(key="alpha", unit="model-alpha", was_live=True),
-                action="stop",
-                key="alpha",
-                mutation_id=mut_id,
-            )
+    async def _run_early_abort() -> None:
+        mut_id = _app._claim(rt3, "start", "alpha", "start alpha")
+        rt3.aborted_mutations.add(mut_id)
+        await _app._run_mutation(
+            rt3, "start alpha", lambda: None, action="start", key="alpha", mutation_id=mut_id
         )
-        # Wait until `_run_mutation` has entered and exited `rt.lock` (busy cleared)
-        deadline = time.monotonic() + 2.0
-        while rt.busy is not None and time.monotonic() < deadline:
-            await asyncio.sleep(0.005)
-        state_when_lock_released.append(dict(rt.state))
-        await task
 
-    asyncio.run(_run_and_probe())
-    assert state_when_lock_released
-    alpha_row = next(m for m in state_when_lock_released[0]["models"] if m["key"] == "alpha")
-    assert alpha_row["live"] is False, f"stale rt.state observed after busy cleared: {alpha_row}"
-    assert state_when_lock_released[0]["busy"] is None
+    asyncio.run(_run_early_abort())
+    assert rt3.busy is None
+    assert rt3.completed_mutation_epoch == rt3.mutation_epoch
+    assert rt3.state_epoch == rt3.completed_mutation_epoch
+    assert any(et == "state" for et, _ in published)
