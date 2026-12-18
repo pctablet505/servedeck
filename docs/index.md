@@ -30,13 +30,13 @@ servedeck wire --apply        # rewrite the client configs (no flag = dry-run di
 
 - **Not zero-downtime.** A switch stops the model in the main slot, waits for the GPU to release its memory, then boots the next one. A measured Flash-Next boot took 137 seconds warm, and a cold boot was up to about 10 minutes when last measured. See [Operations](OPERATIONS.md).
 - **Not an inference engine or a model downloader.** It supervises the vLLM builds you provide and checks that the weights are on disk. See [Builds](BUILDS.md).
-- **Not multi-host and not authenticated.** It binds `127.0.0.1` only.
+- **Single-host, loopback by default.** It binds `127.0.0.1` by default; non-loopback binds require `SERVEDECK_API_TOKEN_FILE` (Bearer auth on API/gateway routes plus an `HttpOnly` session login for the browser dashboard) and an explicit `Host` allowlist.
 - **Not finished.** Version 0.1.0, alpha, built around one workstation. The docs are that machine's operating record: an RTX PRO 6000 Blackwell with 95.6 GiB, and a date on every measurement. Read the numbers as one machine's, not as a benchmark.
 
 ## Recovery and measurements
 
 - A failed boot, an engine that died, a leaked 40 GiB `/dev/shm` buffer, a GPU that fell off the bus: the [recovery playbooks](OPERATIONS.md#recovery).
-- Launch flags, capacity and measured throughput per model: [Flash-Next](models/flashnext.md), [Qwen3.8-27B](models/qwen27b.md), [GLM-5.3](models/glm53.md) and [LFM2.5-350M](models/lfm2.md).
+- Launch flags, capacity and measured throughput per model: [Ornith-1.5-122B](models/ornith.md), [Flash-Next](models/flashnext.md), [Qwen3.8-27B](models/qwen27b.md), [GLM-5.3](models/glm53.md) and [LFM2.5-350M](models/lfm2.md).
 - The machine itself: [power cap, Xid history, RAM, sysctl, PCIe and disk](HOST.md).
 - Why it is built this way: [Decisions](DECISIONS.md).
 

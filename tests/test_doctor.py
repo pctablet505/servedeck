@@ -275,7 +275,7 @@ def test_check_port_live_lfm2_on_8007():
     m = _fake_model(key="lfm2", id="LFM2.5-350M", port=8007)
     r = doctor.check_port(m, timeout=2.0)
     assert r.ok is True, r.detail
-    assert "listening" in r.detail
+    assert r.detail == "not listening" or "listening, serves" in r.detail, r.detail
 
 
 def test_check_port_live_gateway_on_8010():
@@ -286,9 +286,9 @@ def test_check_port_live_gateway_on_8010():
     the v1 -> v2 cutover it changes owner entirely.  The property under test is
     that check_port reports honestly either way — ok when the expected id is
     served, a detail naming the HTTP status when the gateway answers but has
-    no model behind it (a real 503 seen on 2026-09-14), and ok "not listening"
-    when nothing answers at all (servedeck stopped, or a test sandbox with no
-    route to it).
+    no model behind it (a real 503 seen on 2026-09-14) or requires auth (401),
+    and ok "not listening" when nothing answers at all (servedeck stopped, or
+    a test sandbox with no route to it).
     """
     m = _fake_model(key="gw", id="Qwen3.8-27B-NVFP4", port=8010)
     r = doctor.check_port(m, timeout=2.0)
@@ -296,7 +296,7 @@ def test_check_port_live_gateway_on_8010():
         assert "Qwen3.8-27B-NVFP4" in r.detail or r.detail in ("ok", "not listening"), r.detail
     else:
         assert "HTTP" in r.detail or "expected one of" in r.detail, r.detail
-        assert "503" in r.detail or "expected one of" in r.detail, r.detail
+        assert any(tok in r.detail for tok in ("503", "401", "403", "expected one of")), r.detail
 def test_a_client_reference_to_a_remote_host_is_reported_but_never_probed(tmp_path):
     """doctor must not send a request off this box.
 
@@ -390,7 +390,7 @@ def test_check_port_against_the_real_live_gateway_on_8010():
 
     ids = [e.get("id") for e in live.json().get("data", [])]
     if m.id in ids:
-        assert r.ok is True and "listening" in r.detail, r
+        assert r.ok is True and "listening, serves" in r.detail, r
     else:
         assert r.ok is False and "expected one of" in r.detail, r
 

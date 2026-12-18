@@ -140,6 +140,9 @@ def parse(lines: Iterable[str]) -> BootFacts:
     found: dict[str, object] = {}
     for line in lines:
         if (m := _FREE.search(line)) is not None:
+            # New engine boot starts here: discard any lines from an earlier
+            # boot in the same unit journal so fields never mix across boots.
+            found = {}
             found["device_free_gib"] = _f(m.group(1))
             found["device_total_gib"] = _f(m.group(2))
         if (m := _DESIRED.search(line)) is not None:
@@ -155,6 +158,8 @@ def parse(lines: Iterable[str]) -> BootFacts:
             found["kv_tokens"] = int(_f(m.group(1)))
             if m.group(3) is not None:
                 found["max_concurrency"] = _f(m.group(3))
+            else:
+                found.pop("max_concurrency", None)
     return BootFacts(**found)  # type: ignore[arg-type]
 
 
@@ -201,6 +206,8 @@ def observation(
     max_num_seqs: int | None,
     kv_cache_dtype: str | None,
     ts: str,
+    mamba_ssm_dtype: str | None = None,
+    model_key: str | None = None,
 ) -> dict | None:
     """One observation, shaped exactly like the entries already in the store.
 
@@ -232,16 +239,22 @@ def observation(
         ),
         "device_total_gib": facts.device_total_gib,
     }
-    return {
+    inputs: dict[str, object] = {
+        "util": facts.util,
+        "max_model_len": ctx,
+        "max_num_seqs": max_num_seqs,
+        "kv_cache_dtype": kv_cache_dtype,
+    }
+    if mamba_ssm_dtype is not None:
+        inputs["mamba_ssm_dtype"] = mamba_ssm_dtype
+    out: dict[str, object] = {
         "repo_id": repo_id,
         "backend": backend,
         "trust": "measured",
         "ts": ts,
-        "inputs": {
-            "util": facts.util,
-            "max_model_len": ctx,
-            "max_num_seqs": max_num_seqs,
-            "kv_cache_dtype": kv_cache_dtype,
-        },
+        "inputs": inputs,
         "measured": measured,
     }
+    if model_key is not None:
+        out["model_key"] = model_key
+    return out

@@ -40,6 +40,7 @@ import os
 import re
 import signal
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -98,13 +99,19 @@ def _spec_ctx(spec: Any) -> int | None:
 
 
 def _argv_str(argv: Sequence[str], flag: str) -> str | None:
-    """The value of ``flag`` in an argv list, or None if absent or last."""
+    """The last value of ``flag`` in an argv list (matching argparse), or None."""
+    value: str | None = None
     for i, token in enumerate(argv):
         if token == flag and i + 1 < len(argv):
-            return argv[i + 1]
-        if token.startswith(flag + "="):
-            return token.split("=", 1)[1]
-    return None
+            value = argv[i + 1]
+        elif token.startswith(flag + "="):
+            value = token.split("=", 1)[1]
+    return value
+
+
+def _has_argv_flag(argv: Sequence[str], flag: str) -> bool:
+    prefix = flag + "="
+    return any(token == flag or token.startswith(prefix) for token in argv)
 
 
 UNIT_PREFIX = "model-"
@@ -550,29 +557,35 @@ def reap_offload_regions(
 
 
 def apply_argv_overrides(argv: list[str], overrides: Mapping[str, str | None] | None) -> list[str]:
-    """Replace a flag's value in ``argv`` (or append the pair when absent).
-    A value of ``None`` removes the flag and its value."""
+    """Replace every occurrence of a flag's value in ``argv`` (or append the pair
+    when absent). A value of ``None`` removes all occurrences of the flag."""
     if not overrides:
         return argv
     out = list(argv)
     for flag, value in overrides.items():
         eq_prefix = f"{flag}="
-        for i, a in enumerate(out):
-            if a == flag and i + 1 < len(out):
-                if value is None:
-                    del out[i : i + 2]
-                else:
-                    out[i + 1] = str(value)
-                break
+        rebuilt: list[str] = []
+        replaced = False
+        i = 0
+        while i < len(out):
+            a = out[i]
+            if a == flag:
+                if value is not None and not replaced:
+                    rebuilt.extend([flag, str(value)])
+                    replaced = True
+                i += 2 if i + 1 < len(out) else 1
+                continue
             if a.startswith(eq_prefix):
-                if value is None:
-                    del out[i]
-                else:
-                    out[i : i + 1] = [flag, str(value)]
-                break
-        else:
-            if value is not None:
-                out += [flag, str(value)]
+                if value is not None and not replaced:
+                    rebuilt.extend([flag, str(value)])
+                    replaced = True
+                i += 1
+                continue
+            rebuilt.append(a)
+            i += 1
+        if value is not None and not replaced:
+            rebuilt.extend([flag, str(value)])
+        out = rebuilt
     return out
 
 
@@ -730,6 +743,29 @@ class Control:
         self._aborted: set[str] = set()
         self._abort_all: bool = False
         self._booting: set[str] = set()
+        self._boot_gen_lock = threading.Lock()
+        self._boot_gen_counter: int = 0
+        self._boot_gen: dict[str, int] = {}
+        self._shutdown = threading.Event()
+
+    def shutdown(self) -> None:
+        """Signal blocking wait loops to unwind cleanly on server shutdown
+        without stopping running model units or modifying desired state."""
+        self._shutdown.set()
+
+    def _sleep_interruptible(self, seconds: float) -> bool:
+        """Sleep up to ``seconds``; return True if shutdown has been signalled."""
+        if self._shutdown.is_set():
+            return True
+        if self._sleep is time.sleep:
+            return self._shutdown.wait(seconds)
+        self._sleep(seconds)
+        return self._shutdown.is_set()
+
+    def boot_generation(self, key: str) -> int | None:
+        """Monotonic generation of the current boot for ``key``, or None."""
+        with self._boot_gen_lock:
+            return self._boot_gen.get(key) if key in self._booting else None
 
     def offload_witnesses(self, live: Sequence[LiveModel] | None = None) -> list[int] | None:
         """The pids that must be visible before a buffer counts as orphaned.
@@ -838,25 +874,19 @@ class Control:
             repo_id = str(getattr(spec, "repo", None) or getattr(spec, "id", key) or key)
             # The backend string the RESOLVER keys on, which is the one
             # discover_models() derives from the hub cache -- not models.toml's
-            # `build`. They differ here: the hub says "flashnext" where the
-            # registry says "qwen38next", and resolve_inputs filters
-            # observations by the hub's value. An entry tagged with the other
-            # one is written, kept, and then silently skipped at read time,
-            # which is indistinguishable from never having measured at all.
-            backend = next(
-                (
-                    e.backend
-                    for e in _discovery.discover_models()
-                    if e.repo_id == repo_id and e.backend
-                ),
-                getattr(spec, "build", None) or "",
-            )
+            # `build` (and never a Build dataclass instance).
+            discovered = _discovery.discover_models()
+            entry = next((e for e in discovered if e.repo_id == repo_id), None)
+            raw_build = getattr(spec, "build_name", None)
+            if not isinstance(raw_build, str) or not raw_build:
+                spec_build = getattr(spec, "build", None)
+                raw_build = spec_build if isinstance(spec_build, str) else ""
+            backend = (entry.backend if (entry is not None and entry.backend) else raw_build) or ""
             store = _discovery.load_observations()
-            # Weights are a property of the checkpoint, not of the launch, and
-            # this boot does not print them in a form worth re-deriving. Carry
-            # the last measured value for this repo forward so the overhead
-            # residual is fitted against the same weights the panel predicts
-            # with; without it the residual would absorb the weights error too.
+            # Carry the last measured weights for this repo forward; if this is
+            # the very first recorded boot, fall back to the safetensors Tier-3
+            # estimate or vLLM's own reported consumed_gib so we never write a
+            # weights_gib=None observation that hides prior/estimated capacity.
             weights_gib = next(
                 (
                     (o.get("measured") or {}).get("weights_gib")
@@ -866,6 +896,13 @@ class Control:
                 ),
                 None,
             )
+            if weights_gib is None and entry is not None:
+                weights_gib = _discovery._estimate_weights_gib(
+                    getattr(entry, "safetensors_gib", None),
+                    getattr(entry, "model_type", None),
+                )[0]
+            if weights_gib is None and facts.consumed_gib is not None and facts.consumed_gib > 0:
+                weights_gib = facts.consumed_gib
             obs = _bootfacts.observation(
                 repo_id=repo_id,
                 backend=backend,
@@ -873,14 +910,12 @@ class Control:
                 weights_gib=weights_gib,
                 basis_gib=_capacity.GPU_TOTAL_GIB,
                 # The resolver's tier 1 is an EXACT ctx match, so an
-                # observation recorded with ctx=None can never be found by it
-                # -- it sits in the store looking like data and shadows
-                # nothing, while the panel keeps using an older entry. A launch
-                # that does not pass --max-model-len still has a context: the
-                # registry's.
+                # observation recorded with ctx=None can never be found by it.
                 ctx=_argv_int(argv, "--max-model-len") or _spec_ctx(spec),
                 max_num_seqs=_argv_int(argv, "--max-num-seqs"),
                 kv_cache_dtype=_argv_str(argv, "--kv-cache-dtype"),
+                mamba_ssm_dtype=_argv_str(argv, "--mamba-ssm-cache-dtype"),
+                model_key=key,
                 ts=time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             )
             if obs is None:
@@ -1029,16 +1064,27 @@ class Control:
         function returns, at least 700 MiB of the free pool is still there for
         the worker that is about to claim it.
         """
-        if requested_util is not None and (
-            isinstance(requested_util, bool)
-            or not math.isfinite(requested_util)
-            or not (0.0 < requested_util <= 1.0)
-        ):
-            return Refusal(
-                reason="not_enough_vram",
-                message=f"requested utilisation {requested_util!r} must be in (0, 1]",
-                key=spec.key,
-            )
+        if requested_util is not None:
+            if (
+                isinstance(requested_util, bool)
+                or not isinstance(requested_util, (int, float))
+                or not math.isfinite(requested_util)
+                or not (0.0 < requested_util <= 1.0)
+            ):
+                return Refusal(
+                    reason="not_enough_vram",
+                    message=f"requested utilisation {requested_util!r} must be in (0, 1]",
+                    key=spec.key,
+                )
+            # render_argv serialises --gpu-memory-utilization to 2 decimal places
+            # (f"{util:.2f}"), so check VRAM budget against that exact rounded value.
+            requested_util = round(float(requested_util), 2)
+            if requested_util < 0.01:
+                return Refusal(
+                    reason="not_enough_vram",
+                    message=f"requested utilisation rounds below 0.01 ({requested_util:.2f})",
+                    key=spec.key,
+                )
         total = self.total_mib()
         if total is None or total <= 0:
             return Refusal(
@@ -1180,6 +1226,9 @@ class Control:
         if key not in self._booting:
             self._aborted.discard(key)
             self._abort_all = False
+            with self._boot_gen_lock:
+                self._boot_gen_counter += 1
+                self._boot_gen[key] = self._boot_gen_counter
         self._booting.add(key)
 
         # A buffer leaked by a crashed or killed engine would otherwise hold
@@ -1212,7 +1261,22 @@ class Control:
                     live_key=holder.key,
                 )
 
-        requested_util = None if util is None else float(util)
+        if util is not None and isinstance(util, bool):
+            self._booting.discard(key)
+            return Refusal(
+                reason="not_enough_vram",
+                message=f"requested utilisation {util!r} must be a number in (0, 1]",
+                key=key,
+            )
+        try:
+            requested_util = None if util is None else float(util)
+        except (TypeError, ValueError):
+            self._booting.discard(key)
+            return Refusal(
+                reason="not_enough_vram",
+                message=f"requested utilisation {util!r} must be a number in (0, 1]",
+                key=key,
+            )
         computed = self.compute_util(spec, requested_util=requested_util)
         if isinstance(computed, Refusal):
             self._booting.discard(key)
@@ -1224,6 +1288,18 @@ class Control:
         util = computed
 
         argv = apply_argv_overrides(list(spec.render_argv(util, spec.port)), argv_overrides)
+        kv_bpt = getattr(spec, "kv_cache_bytes_per_token", None)
+        if (
+            kv_bpt
+            and argv_overrides
+            and "--max-model-len" in argv_overrides
+            and "--kv-cache-memory-bytes" not in argv_overrides
+        ):
+            eff_ctx = _argv_int(argv, "--max-model-len")
+            if eff_ctx and eff_ctx > 0:
+                argv = apply_argv_overrides(
+                    argv, {"--kv-cache-memory-bytes": str(eff_ctx * int(kv_bpt))}
+                )
         env = dict(spec.render_env())
         env.setdefault("PATH", f"{spec.venv_bin}:/usr/local/bin:/usr/bin:/bin")
 
@@ -1280,7 +1356,7 @@ class Control:
         # --kv-offloading-size to any model; on one that already parks its
         # experts in host RAM via --cpu-offload-gb, the two add up to more
         # than the box has.
-        if "--cpu-offload-gb" in argv and "--kv-offloading-size" in argv:
+        if _has_argv_flag(argv, "--cpu-offload-gb") and _has_argv_flag(argv, "--kv-offloading-size"):
             self._booting.discard(key)
             return Refusal(
                 reason="conflicting_offload",
@@ -1402,6 +1478,10 @@ class Control:
         # intent the operator already recorded. Erasing it because one boot
         # attempt failed means the model is never retried and nothing says
         # why. The unit is stopped; the intent is not.
+        # If servedeck itself is shutting down, do NOT stop the booting unit or
+        # alter desired state: servedeck restarting must never kill a model (R4).
+        if self._shutdown.is_set():
+            return result
         try:
             units.stop(unit, run=self._run)
         except UnitError as exc:
@@ -1493,6 +1573,17 @@ class Control:
         stream = units.journal_follow(unit, since, spawn=self._spawn)
         try:
             while True:
+                if self._shutdown.is_set():
+                    return StartResult(
+                        key=key,
+                        unit=unit,
+                        ready=False,
+                        elapsed_s=self._clock() - started_at,
+                        markers=list(markers),
+                        failure="servedeck is shutting down",
+                        journal=[],
+                        aborted=False,
+                    )
                 if self._take_abort(key):
                     return finish(
                         False,
@@ -1605,22 +1696,40 @@ class Control:
             reaped=tuple(self.reap_offload()),
         )
 
-    def abort(self, key: str | None = None, *, stop_unit: bool = True) -> bool:
+    def abort(
+        self,
+        key: str | None = None,
+        *,
+        stop_unit: bool = True,
+        generation: int | None = None,
+    ) -> bool:
         """Cancel an in-flight boot immediately.
 
         Signals wait_ready / switch to exit on its next tick and (when
         ``stop_unit=True``) stops the booting unit via systemd. Only a boot
         this Control is running is touched: ``key`` must be in ``_booting``,
         and ``key=None`` means every key in it. A model that is already
-        serving is never stopped from here; that is :meth:`stop`. Returns
-        whether there was a boot to cancel.
+        serving is never stopped from here; that is :meth:`stop`. When
+        ``generation`` is supplied alongside ``stop_unit=True``, the unit stop
+        is skipped if a newer boot generation has already begun for that key.
         """
         import contextlib
         if key is not None:
-            if key not in self._booting:
-                return False
-            self._aborted.add(key)
-            targets = [key]
+            if generation is not None:
+                with self._boot_gen_lock:
+                    cur_gen = self._boot_gen.get(key)
+                if cur_gen != generation:
+                    return False
+                if not stop_unit and key not in self._booting:
+                    return False
+                targets = [key]
+                if key in self._booting:
+                    self._aborted.add(key)
+            else:
+                if key not in self._booting:
+                    return False
+                self._aborted.add(key)
+                targets = [key]
         else:
             if not self._booting:
                 return False
@@ -1683,14 +1792,28 @@ class Control:
         while model.port is not None and (
             self._probe(model.port) is not None or self._listener_pid(model.port) is not None
         ):
+            if self._shutdown.is_set():
+                break
             if self._clock() >= deadline:
-                for p in reversed(tree):
+                # Re-scan descendants right before SIGKILL so newly spawned
+                # workers are not left holding the port or VRAM.
+                live_tree = list(dict.fromkeys([model.pid, *self._descendants(model.pid), *tree]))
+                for p in reversed(live_tree):
                     try:
                         self._kill(p, signal.SIGKILL)
                     except OSError:
                         pass
+                kill_deadline = self._clock() + 3.0
+                while (
+                    self._clock() < kill_deadline
+                    and not self._shutdown.is_set()
+                    and (self._probe(model.port) is not None or self._listener_pid(model.port) is not None)
+                ):
+                    if self._sleep_interruptible(0.25):
+                        break
                 break
-            self._sleep(0.5)
+            if self._sleep_interruptible(0.5):
+                break
         return StopResult(
             key=key, unit=ADOPTED_UNIT, was_live=True, held_mib=held, free_before_mib=free_before,
             reaped=tuple(self.reap_offload()),
@@ -1764,6 +1887,9 @@ class Control:
 
         self._aborted.discard(key)
         self._abort_all = False
+        with self._boot_gen_lock:
+            self._boot_gen_counter += 1
+            self._boot_gen[key] = self._boot_gen_counter
         self._booting.add(key)
         try:
             holder = self.live_main()
@@ -1782,7 +1908,7 @@ class Control:
                 # have something to bring back.
                 result = self.stop(holder.key, forget_intent=False)
                 if isinstance(result, Refusal):
-                    return result
+                    return replace(result, key=key, live_key=holder.key)
                 stopped = result
                 released, waited, free_after, reason = self._wait_for_release(
                     free_before=result.free_before_mib,
@@ -1879,6 +2005,113 @@ class Control:
         finally:
             self._booting.discard(key)
 
+    def restart_resident(
+        self,
+        key: str,
+        *,
+        timeout_s: float = 900.0,
+        release_timeout_s: float = RELEASE_TIMEOUT_S,
+        on_progress: ProgressCallback | None = None,
+        util: float | None = None,
+        argv_overrides: Mapping[str, str | None] | None = None,
+    ) -> SwitchResult | Refusal:
+        """Stop a live resident model (preserving desired state), wait for its
+        VRAM release, and start it again with the requested parameters."""
+        spec = self._spec(key)
+        if spec is None:
+            return Refusal(reason="unknown_model", message=f"no model {key!r} in the registry", key=key)
+        if spec.slot != "resident":
+            return Refusal(
+                reason="not_resident_slot",
+                message=f"{key} is a {spec.slot} model; use switch() for main-slot models",
+                key=key,
+            )
+
+        self._aborted.discard(key)
+        self._abort_all = False
+        with self._boot_gen_lock:
+            self._boot_gen_counter += 1
+            self._boot_gen[key] = self._boot_gen_counter
+        self._booting.add(key)
+        try:
+            stopped = self.stop(key, forget_intent=False)
+            if isinstance(stopped, Refusal):
+                return stopped
+            released, waited, free_after, reason = self._wait_for_release(
+                free_before=stopped.free_before_mib,
+                held_mib=stopped.held_mib,
+                timeout_s=release_timeout_s,
+                on_progress=on_progress,
+                key=key,
+            )
+            if self._take_abort(key):
+                return SwitchResult(
+                    stopped=stopped,
+                    released=released,
+                    waited_s=waited,
+                    free_after_mib=free_after,
+                    started=StartResult(
+                        key=key,
+                        unit=self.unit_for(key),
+                        ready=False,
+                        elapsed_s=waited,
+                        markers=[],
+                        failure=f"boot of {key} was cancelled by operator",
+                        aborted=True,
+                        journal=[],
+                    ),
+                )
+            if reason == "vram_accounting_unavailable":
+                return SwitchResult(
+                    stopped=stopped,
+                    released=False,
+                    waited_s=waited,
+                    free_after_mib=free_after,
+                    started=Refusal(
+                        reason="vram_accounting_unavailable",
+                        message=(
+                            f"nvidia-smi cannot report free VRAM, so there is no way to tell "
+                            f"whether {stopped.unit} let go. Refusing to boot {key} on the "
+                            f"assumption that it did."
+                        ),
+                        key=key,
+                        live_key=key,
+                    ),
+                )
+            if not released:
+                return SwitchResult(
+                    stopped=stopped,
+                    released=False,
+                    waited_s=waited,
+                    free_after_mib=free_after,
+                    started=Refusal(
+                        reason="vram_not_released",
+                        message=(
+                            f"{stopped.unit} held {stopped.held_mib} MiB; after {waited:.0f}s only "
+                            f"{(free_after or 0) - (stopped.free_before_mib or 0)} MiB came back. "
+                            f"Refusing to boot {key} into a card that is still occupied."
+                        ),
+                        key=key,
+                        live_key=key,
+                    ),
+                )
+            started = self.start(
+                key,
+                timeout_s=timeout_s,
+                on_progress=on_progress,
+                util=util,
+                argv_overrides=argv_overrides,
+            )
+            return SwitchResult(
+                stopped=stopped,
+                released=released,
+                waited_s=waited,
+                free_after_mib=free_after,
+                started=started,
+            )
+        finally:
+            self._booting.discard(key)
+
     def _wait_for_release(
         self,
         free_before: int | None,
@@ -1930,6 +2163,8 @@ class Control:
     ) -> tuple[bool, float, int | None, str | None]:
         while True:
             free_now = self._free_mib()
+            if self._shutdown.is_set():
+                return False, self._clock() - started, free_now, "shutdown"
             if self._abort_pending(key):
                 return False, self._clock() - started, free_now, "aborted"
             if free_now is not None and free_now >= target:
@@ -1945,7 +2180,8 @@ class Control:
                         elapsed_s=waited,
                     )
                 )
-            self._sleep(1.0)
+            if self._sleep_interruptible(1.0):
+                return False, self._clock() - started, self._free_mib(), "shutdown"
 
     def _wait_for_plateau(
         self,
@@ -1960,6 +2196,8 @@ class Control:
         stable = 0
         while True:
             free_now = self._free_mib()
+            if self._shutdown.is_set():
+                return False, self._clock() - started, free_now, "shutdown"
             if self._abort_pending(key):
                 return False, self._clock() - started, free_now, "aborted"
             if free_now is None:
@@ -1985,7 +2223,8 @@ class Control:
                         elapsed_s=waited,
                     )
                 )
-            self._sleep(1.0)
+            if self._sleep_interruptible(1.0):
+                return False, self._clock() - started, self._free_mib(), "shutdown"
 
     # -- adopt / reconcile ------------------------------------------------
 
@@ -2024,6 +2263,7 @@ class Control:
         desired: Desired | None = None,
         timeout_s: float = 900.0,
         on_progress: ProgressCallback | None = None,
+        on_model_start: Callable[[str], None] | None = None,
     ) -> Reconciliation:
         """At servedeck start: make desired state true, restarting nothing.
 
@@ -2049,10 +2289,14 @@ class Control:
 
         order = [*want.residents, *([want.main] if want.main else [])]
         for key in order:
+            if self._shutdown.is_set():
+                break
             model = existing.get(key)
             if model is not None:
                 (already if model.ready else booting).append(key)
                 continue
+            if on_model_start is not None:
+                on_model_start(key)
             # The settings the operator last applied, not the registry
             # defaults: without this a reboot silently re-tuned the box.
             stored = want.launch_for(key)
@@ -2070,6 +2314,8 @@ class Control:
                 refused.append(result)
             else:
                 started.append(result)
+                if result.aborted or self._shutdown.is_set():
+                    break
                 existing[key] = LiveModel(
                     key=key,
                     unit=result.unit,

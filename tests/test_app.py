@@ -1053,25 +1053,36 @@ def test_headroom_with_no_gpu_reading_still_reports_the_measured_pool() -> None:
     assert head["unavailable"] is None
 
 
-def test_a_failing_gpu_query_does_not_break_the_poller(runtime, monkeypatch) -> None:
-    """`_collect_facts` runs in a worker thread on a timer. If an nvidia-smi
-    that raises took the poller down, /api/state would freeze at whatever it
-    last said and go on looking authoritative."""
+@pytest.mark.anyio
+async def test_a_failing_gpu_query_does_not_break_the_poller(runtime, monkeypatch) -> None:
+    """`_poll_loop` runs `_collect_facts` on a timer. If an nvidia-smi failure
+    took the poller down, /api/state would freeze at whatever it last said and
+    go on looking authoritative. Prove the loop catches the error and keeps
+    polling on the next tick."""
+    calls = 0
+    second_done = asyncio.Event()
+    orig_collect = _app._collect_facts
 
-    def boom() -> int:
-        raise OSError("nvidia-smi: no devices were found")
+    def flaky_collect(rt):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OSError("nvidia-smi: no devices were found")
+        res = orig_collect(rt)
+        rt.loop.call_soon_threadsafe(second_done.set)
+        return res
 
-    monkeypatch.setattr(_app._gpu, "total_mib", boom)
-    with pytest.raises(OSError):
-        _app._collect_facts(runtime)
-    # ...and the loop around it swallows that, which is what keeps it polling.
-    assert "log.exception" in _poll_loop_source()
-
-
-def _poll_loop_source() -> str:
-    import inspect
-
-    return inspect.getsource(_app._poll_loop)
+    runtime.loop = asyncio.get_running_loop()
+    monkeypatch.setattr(_app, "POLL_INTERVAL_S", 0.01)
+    monkeypatch.setattr(_app, "_collect_facts", flaky_collect)
+    task = asyncio.create_task(_app._poll_loop(runtime))
+    try:
+        await asyncio.wait_for(second_done.wait(), timeout=2.0)
+        assert calls >= 2
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
 
 
 # ==========================================================================

@@ -88,7 +88,7 @@ deletes nothing it cannot prove is unused.
 - **Not zero-downtime.** `switch` stops one model before it starts the next; a measured warm start of the
   Flash-Next model took 137 s (2026-09-17).
 - **Not an inference engine or a model downloader.** It supervises the vLLM builds you provide.
-- **Local only.** It binds `127.0.0.1`, with no login.
+- **Local by default, token-gated when exposed.** It binds `127.0.0.1` by default (loopback-only without auth), and requires `SERVEDECK_API_TOKEN_FILE` (mode `0600`, >= 32 bytes) for non-loopback binds, with Bearer auth for API/gateway clients and an `HttpOnly` session login for the browser dashboard.
 - **Alpha.** Version 0.1.0; the docs are the operating record of the machine it was built on, with dates.
 
 ## Where next

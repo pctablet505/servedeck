@@ -231,7 +231,12 @@ def _parse(raw: dict[str, object]) -> Desired:
             if isinstance(argv_raw, dict):
                 for flag, value in argv_raw.items():
                     if isinstance(flag, str) and flag.startswith("-"):
-                        argv[flag] = value if isinstance(value, str) else None
+                        if isinstance(value, str):
+                            argv[flag] = value
+                        elif isinstance(value, (int, float)) and not isinstance(value, bool):
+                            argv[flag] = str(value)
+                        else:
+                            argv[flag] = None
             parsed = Launch(
                 util=float(util) if isinstance(util, (int, float)) and not isinstance(util, bool) else None,
                 argv=argv,

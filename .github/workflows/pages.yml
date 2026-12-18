@@ -10,6 +10,10 @@ on:
       - "docs/**"
       - "docs-theme/**"
       - "mkdocs.yml"
+      - "README.md"
+      - "CITATION.cff"
+      - "pyproject.toml"
+      - "servedeck/**"
       - "tests/test_site.py"
       - ".github/workflows/pages.yml"
   pull_request:
@@ -17,6 +21,10 @@ on:
       - "docs/**"
       - "docs-theme/**"
       - "mkdocs.yml"
+      - "README.md"
+      - "CITATION.cff"
+      - "pyproject.toml"
+      - "servedeck/**"
       - "tests/test_site.py"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
@@ -44,11 +52,11 @@ jobs:
       - name: Test the site
         run: python -m pytest tests/test_site.py -q -rs -p no:cacheprovider
       - name: Build
-        run: python -m mkdocs build --strict
+        run: python -m mkdocs build --strict -d "${RUNNER_TEMP:?RUNNER_TEMP must be set}/site"
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         if: github.event_name != 'pull_request'
         with:
-          path: site
+          path: ${{ runner.temp }}/site
 
   deploy:
     if: github.event_name != 'pull_request'

@@ -73,8 +73,8 @@ def _load_manifest(name: str) -> dict:
         return tomllib.load(f)
 
 
-def test_at_least_the_three_documented_builds_exist() -> None:
-    assert {"stock", "qwen38next", "glm53"} <= set(BUILD_NAMES)
+def test_at_least_the_four_documented_builds_exist() -> None:
+    assert {"stock", "stock032", "qwen38next", "glm53"} <= set(BUILD_NAMES)
 
 
 @pytest.mark.parametrize("name", BUILD_NAMES)
@@ -217,6 +217,23 @@ def test_build_sh_dry_run_never_touches_the_filesystem(name: str, tmp_path) -> N
     assert result.returncode == 0
     assert not target.exists(), (
         f"{name}: build.sh --dry-run created {target} -- a dry run must only print"
+    )
+
+
+@pytest.mark.parametrize("name", BUILD_NAMES)
+@pytest.mark.parametrize("script_name", ("check.sh", "build.sh"))
+def test_build_and_check_scripts_pass_bash_syntax_check(name: str, script_name: str) -> None:
+    """Every build.sh and check.sh must parse cleanly under bash -n."""
+    script = BUILDS_DIR / name / script_name
+    assert script.is_file(), f"{name}: {script_name} missing"
+    result = subprocess.run(
+        ["bash", "-n", str(script)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, (
+        f"{name}/{script_name} failed bash -n (rc={result.returncode}):\n{result.stderr}"
     )
 
 

@@ -31,7 +31,7 @@ Rendered from `[models.qwen27b]`; argv verified 2026-09-18 by rendering it.
 |---|---|---|
 | `--served-model-name` | `Qwen3.8-27B-NVFP4 RadixArk/Qwen3.8-27B-NVFP4 qwen27b inline` | Every name a client was ever wired to answers. v1 launched one name and broke configs written against the repo id. |
 | `--max-model-len` | 262,144 | The trained ceiling, and the owner's rule: full native context, never pool ÷ agents ([../DECISIONS.md](../DECISIONS.md)). |
-| `--gpu-memory-utilization` | 0.95 | Pinned, not computed: the owner's deliberate choice for KV headroom (2026-09-11). Make it safe, do not lower it. |
+| `--gpu-memory-utilization` | 0.40 | Pinned in `models.toml` since 2026-09-27 for shared GPU budgeting (LLM + training + eval concurrently alongside `lfm2` at `0.05`, keeping full 262k context); previously `0.95` on 2026-09-11 when dedicated to serving. |
 | `--speculative-config` | `{"method":"mtp","num_speculative_tokens":4}` | The checkpoint ships its own MTP head (`mtp.layers.0.*`), so speculation is lossless by construction — drafts are verified in the forward pass the model would have done anyway. 4 is the measured peak. |
 | `--max-num-seqs` | 16 | The live v1 override (script default 128); sized for 2-3 large-context agents plus small ones. The pool fits far more short requests, so this can rise once saturation stability is re-checked. |
 | `--enable-prefix-caching` | — | Codex and the chat clients resend the whole conversation each turn; without it every turn re-prefills the full history. |
@@ -59,7 +59,7 @@ still gets `Restart=always` and `TimeoutStopSec=120`.
 Utilisation buys concurrent full-length sessions, not speed: 140.4 tok/s single-stream at both 0.47
 and 0.85 (on or before 2026-08-27; not re-measured). The fixed floor is ~24.7 GiB of weights,
 activations and CUDA graphs and each 262,144-token context costs ~8.84 GiB of KV (same era).
-`compute_util` treats the pinned 0.95 as a requirement: it refuses when that much does not fit,
+`compute_util` treats the pinned `util` in `models.toml` (`0.40` since 2026-09-27; `0.95` in the earlier dedicated-card runs above) as a requirement: it refuses when that much does not fit,
 naming what is free, and never quietly launches lower.
 
 ## Measured performance
@@ -197,8 +197,7 @@ proves nothing. Other prebuilt shapes may still be missing.
    ever moves there the launch fails fast with a local-files-only error. `servedeck doctor`'s
    `weights (qwen27b)` row reports that before a launch.
 2. **The eviction**: the card is full while Flash-Next serves, so `switch`, not `start`.
-3. **Utilisation actually applied**: confirm `--gpu-memory-utilization 0.95` and a KV pool near
-   1.82 M tokens at ctx 262,144. `desired.json` (schema 3) records the launch settings and replays
+3. **Utilisation actually applied**: confirm `--gpu-memory-utilization 0.40` (or `0.95` when launched dedicated via Configure, which measured a KV pool near 1.82 M tokens at ctx 262,144). `desired.json` (schema 3) records the launch settings and replays
    them on restart and reboot, so a wrong first launch repeats itself until corrected.
 4. **The race**: confirm `kv_cache_dtype=fp8_e4m3` in the boot log, then watch for Xid 31 and
    `Segfault encountered`. Under `Restart=always` a fault becomes a restart, and the poll relaunches a

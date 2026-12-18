@@ -1,5 +1,5 @@
 # builds/stock032/MANIFEST.toml — captured 2026-10-22.
-# Serves [models.ornith] per models.toml [builds].stock032.
+# Serves [models.ornith] and [models.kb-rr-qwen3-4b] per models.toml [builds].stock032.
 #
 # A plain PyPI wheel install like builds/stock, one vLLM release later: [tree]
 # and [patches] are empty on purpose. stock stays on 0.29.0 for its models.

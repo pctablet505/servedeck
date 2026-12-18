@@ -148,7 +148,7 @@
             <div class="acell">
               <div class="k">GPU utilization <span class="u">share of the card vLLM may reserve</span></div>
               <div class="ctl">
-                <input type="range" id="util" min="40" max="98" value="96" title="0.40 to 0.98" aria-label="GPU memory utilization" aria-describedby="utilV">
+                <input type="range" id="util" min="5" max="98" value="96" title="0.05 to 0.98" aria-label="GPU memory utilization" aria-describedby="utilV">
                 <span class="v mono" id="utilV">0.96</span>
               </div>
             </div>
@@ -281,7 +281,7 @@
 
 
   <!-- Non-blocking confirmation modal -->
-  <dialog class="confirm-dialog" id="confirmDialog">
+  <dialog class="confirm-dialog" id="confirmDialog" aria-labelledby="confirmTitle" aria-describedby="confirmBody">
     <form method="dialog" class="confirm-form">
       <h3 class="confirm-title" id="confirmTitle">Confirm Action</h3>
       <p class="confirm-body" id="confirmBody"></p>

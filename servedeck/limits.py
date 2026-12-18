@@ -21,6 +21,7 @@ with its provenance written beside it.
 
 from __future__ import annotations
 
+import math
 import os
 import shutil
 import subprocess
@@ -106,19 +107,25 @@ def _env_float(name: str, default: float) -> float:
     if not raw:
         return default
     try:
-        return float(raw)
+        val = float(raw)
     except ValueError:
         return default
+    if not math.isfinite(val) or val < 0:
+        return default
+    return val
 
 
-def _env_int(name: str, default: int) -> int:
+def _env_int(name: str, default: int, *, minimum: int = 0) -> int:
     raw = os.environ.get(name)
     if not raw:
         return default
     try:
-        return int(raw)
+        val = int(raw)
     except ValueError:
         return default
+    if val < minimum:
+        return default
+    return val
 
 
 _cached: Limits | None = None
@@ -127,11 +134,11 @@ _cached: Limits | None = None
 def get() -> Limits:
     global _cached
     if _cached is None:
-        total = _env_int("SERVEDECK_GPU_TOTAL_MIB", 0) or detect_gpu_total_mib()
+        total = _env_int("SERVEDECK_GPU_TOTAL_MIB", 0, minimum=1) or detect_gpu_total_mib()
         _cached = Limits(
             gpu_total_mib=total,
             overhead_gib=_env_float("SERVEDECK_OVERHEAD_GIB", DEFAULT_OVERHEAD_GIB),
-            frag_margin_mib=_env_int("SERVEDECK_FRAG_MARGIN_MIB", DEFAULT_FRAG_MARGIN_MIB),
+            frag_margin_mib=_env_int("SERVEDECK_FRAG_MARGIN_MIB", DEFAULT_FRAG_MARGIN_MIB, minimum=0),
         )
     return _cached
 

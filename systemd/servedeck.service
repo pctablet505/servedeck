@@ -14,7 +14,7 @@ Description=servedeck — local model registry, supervisor and gateway
 Documentation=https://github.com/pctablet505/servedeck
 After=graphical-session.target
 
-# --- Observed failure R4 (REDESIGN-2026-09-12.md §4): a crash loop with a
+# --- Observed failure R4 (docs/ARCHITECTURE.md): a crash loop with a
 # real vLLM boot on every lap. On 2026-09-11 this unit could not bind :8010
 # (a hand-started copy held it), had no StartLimit* at all, and looped 67
 # times in 9 minutes. Three attempts in a minute and then a loud, visible

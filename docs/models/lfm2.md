@@ -1,16 +1,17 @@
 ---
 title: "LFM2.5-350M: a small resident model beside a big one"
-description: "A 350M-parameter model that costs about 3 GiB of VRAM and boots in about a minute, used for mechanical jobs and as a real vLLM backend for end-to-end tests."
+description: "A 350M-parameter model with a ~5 GiB resident budget that boots in about a minute, used for mechanical jobs and as a real vLLM backend for end-to-end tests."
 ---
 
 # LFM2.5-350M (`lfm2`)
 
-A 350M-parameter resident that costs about 3 GiB of VRAM and boots in about a minute, kept for two
+A 350M-parameter resident budgeted at `vram_mib = 4895` (~4.8 GiB, util `0.05`; originally `3300` / `0.03` on 2026-09-12) that boots in about a minute, kept for two
 jobs: mechanical work that needs no intelligence (extraction, classification, structured output,
 tool calls), and a real vLLM backend for end-to-end tests of servedeck itself. It is not for
 knowledge or coding work — the model card says so and 2026-09-12 testing agreed. Its value is that
-an experiment or a test no longer has to boot a 90 GiB model. It is also the only registry entry
-with `slot = "resident"`: it co-resides with whatever holds the main slot instead of replacing it.
+an experiment or a test no longer has to boot a 90 GiB model. Like `kb-emb-qwen3-8b` and
+`kb-rr-qwen3-4b`, it is declared with `slot = "resident"`: it co-resides with whatever holds the
+main slot instead of replacing it.
 
 ## Opt-in, and sticky once on
 
@@ -25,8 +26,8 @@ then on reconcile brings it back after a restart or reboot until it is stopped. 
 | Key | Value | Why |
 | --- | --- | --- |
 | `slot` | `resident` | co-resident, budgeted; never takes the main slot |
-| `vram_mib` | 3300 | the budget its utilisation is derived from, not a flag |
-| `ctx` | 32768 | **not** the checkpoint's native 128,000 (`config.json: max_position_embeddings`, checked 2026-09-18): the whole 3.3 GiB budget is sized around a 32k KV cache |
+| `vram_mib` | 4895 | the budget its utilisation is derived from (`floor2(4895/97887) = 0.05`, updated 2026-09-27 from 3300 / 0.03 to assign ~5 GiB beside shared `qwen27b`) |
+| `ctx` | 32768 | **not** the checkpoint's native 128,000 (`config.json: max_position_embeddings`, checked 2026-09-18): the resident's VRAM budget is sized around a 32k KV cache |
 | `port` | 8007 | inherited from the retired unit; clients that hardcoded it still work |
 | `build` | `stock` | vLLM 0.29.0 in `~/Projects/local_llm/.venv-llm-029` |
 | `max_output_tokens` | 4096 | |
@@ -43,9 +44,11 @@ the 681 MiB snapshot is complete on disk (2026-09-18).
 
 ## The arithmetic that decides it fits
 
-A resident's utilisation is derived, `floor2(vram_mib / total_mib)`: 3300 / 97887 → **0.03**. What
-it will actually take is `ceil(97887 x 0.03)` = **2,937 MiB**, and `compute_util` requires that plus
-a 512 MiB CUDA-context cushion (`RESIDENT_CUSHION_MIB`) to be free — **3,449 MiB**.
+A resident's utilisation is derived, `floor2(vram_mib / total_mib)`: at the current `vram_mib = 4895`
+(updated 2026-09-27 for ~5 GiB alongside `qwen27b` at `0.40`), `4895 / 97887` → **0.05** (`ceil(97887 x 0.05)` =
+**4,895 MiB** plus the 512 MiB `RESIDENT_CUSHION_MIB` = **5,407 MiB** free required). At the earlier
+2026-09-12 measurement (`vram_mib = 3300`), `3300 / 97887` → **0.03** (`ceil(97887 x 0.03)` = **2,937 MiB**,
+**3,449 MiB** with cushion), which was sized to sit beside Flash-Next at `0.96`.
 
 The cushion, not the global `margin_mib = 1024`, is the correct charge: the margin is the *main*
 model's context cushion and is already spent by the main model that is running. Charging the
@@ -54,14 +57,10 @@ the situation the resident exists for. Fixed 2026-09-18.
 
 Boot order decides whether both fit, because vLLM refuses to start when free VRAM < util x total:
 
-- Resident first: it holds ~3.2 GiB, leaving enough for Flash-Next's 0.96 requirement of
-  `ceil(97887 x 0.96)` = 93,972 MiB.
-- Main first: whatever the main model leaves has to clear 3,449 MiB. Under the Flash-Next boot
-  running on 2026-09-18 (util 0.96, ctx 262144) the card reports **2,815 MiB free**, which does not
-  — a `start lfm2` now would be refused, naming the numbers. Stop and re-start in resident-first
-  order, or lower the main model's utilisation for that boot.
+- At the current `vram_mib = 4895` (util `0.05`): fits easily beside `qwen27b` (`util = 0.40`), while Flash-Next at `0.96` needs 93,972 MiB and will not share the card without lowering Flash-Next's utilisation (or lowering `lfm2`'s budget back to `3300` / `0.03`).
+- Historical 2026-09-12 check at `0.03`: resident first held ~3.2 GiB, leaving room for Flash-Next's `0.96` requirement; main first left **2,815 MiB free** on 2026-09-18, below the 3,449 MiB check, so `start lfm2` refused until stopped and restarted in resident-first order.
 
-Do not raise this resident's utilisation without lowering the main model's.
+Do not raise this resident's utilisation without accounting for the main model's budget.
 
 ## Measured (2026-09-12, not re-measured since)
 
@@ -74,9 +73,7 @@ Do not raise this resident's utilisation without lowering the main model's.
 | Warm latency | 50-220 ms |
 | Behaviour checked against the live server | plain chat, `tool_choice=auto` with parsed JSON arguments, forced named `tool_choice`, a tool-result round trip, `response_format: json_schema` returning schema-valid JSON |
 
-**Refuted: util 0.04.** It was tried and measured at 4.1 GiB resident, which would have made
-Flash-Next at 0.96 refuse to boot. 0.03 is the shipped value for that reason alone, not for
-tidiness.
+**Historical note (2026-09-12, beside Flash-Next at 0.96):** util `0.04` measured at 4.1 GiB resident and made Flash-Next at `0.96` refuse to boot, so `0.03` was shipped for Flash-Next co-residency before the 2026-09-27 shared-GPU budget raised `lfm2` to `4895` (`0.05`) alongside `qwen27b` (`0.40`).
 
 ## Build: a consolidation choice, not a transcription
 

@@ -15,6 +15,7 @@ benchmark and could not be scraped. A family that is absent degrades to
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -176,6 +177,8 @@ def parse_prometheus(text: str) -> dict[str, list[tuple[dict[str, str], float]]]
                     continue
                 name, labels, value = parts[0], {}, float(parts[1])
         except (ValueError, IndexError):
+            continue
+        if not math.isfinite(value):
             continue
         out.setdefault(name.strip(), []).append((labels, value))
     return out
@@ -627,6 +630,7 @@ class MetricsPoller:
         if self.tokens.is_new_process(tok_sample):
             self.prompt_window.clear()
             self.gen_window.clear()
+            self._last.clear()
 
         # Feed the rolling windows the delta of this scrape's histograms. Done
         # BEFORE the counter-reset check below on purpose: the window does its

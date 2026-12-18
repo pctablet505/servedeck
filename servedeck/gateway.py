@@ -45,6 +45,7 @@ Two rules this file does not bend
 from __future__ import annotations
 
 import logging
+import posixpath
 import time
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
@@ -134,6 +135,7 @@ class Route:
     aliases: tuple[str, ...] = ()
     presets: tuple[str, ...] = ()
     host: str = "127.0.0.1"
+    is_pooling: bool = False
 
     def served_names(self) -> tuple[str, ...]:
         """Every name this route answers to, id first."""
@@ -179,7 +181,7 @@ _METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
 #: main slot — which is what "is the server up" probes mean by them anyway.
 #: ``/ping`` is here because the proxy this replaces forwarded it
 #: (``app.py:1783``'s ``_PROXY_PREFIXES``) and something is probing it.
-_EXTRA_PATHS = ("/health", "/ping", "/metrics", "/tokenize", "/detokenize")
+_EXTRA_PATHS = ("/health", "/ping", "/metrics", "/tokenize", "/detokenize", "/rerank", "/score")
 
 #: Methods whose body can carry a ``model``.  Everything else routes to main.
 _BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
@@ -214,10 +216,40 @@ _RETRY_AFTER_S = 15
 #: Codex speaks this API, where reasoning is already a first-class output
 #: item, so mirroring there would add a field to a shape that never lacked it.
 _RESPONSES_PATH = "/v1/responses"
+_CHAT_ONLY_PATHS = frozenset({"/v1/chat/completions", "/v1/completions"})
+
+
+def _normalize_path(path: str) -> str:
+    norm = posixpath.normpath(path or "/")
+    if not norm.startswith("/"):
+        norm = "/" + norm
+    return norm
+
+
+def _has_invalid_path(request: Request) -> bool:
+    path = request.url.path or "/"
+    if "\\" in path:
+        return True
+    if any(seg in (".", "..") for seg in path.split("/")):
+        return True
+    raw_path = request.scope.get("raw_path")
+    if isinstance(raw_path, (bytes, bytearray)) and raw_path:
+        low = bytes(raw_path).lower()
+        if b"\\" in low or b"%5c" in low or b"%2e" in low:
+            return True
+        if b"/./" in low or b"/../" in low or low.endswith((b"/.", b"/..")):
+            return True
+    return False
 
 
 def _is_responses_path(path: str) -> bool:
-    return path == _RESPONSES_PATH or path.startswith(_RESPONSES_PATH + "/")
+    norm = _normalize_path(path)
+    return norm == _RESPONSES_PATH or norm.startswith(_RESPONSES_PATH + "/")
+
+
+def _is_chat_path(path: str) -> bool:
+    norm = _normalize_path(path)
+    return norm in _CHAT_ONLY_PATHS or _is_responses_path(norm)
 
 
 # ---------------------------------------------------------------------------
@@ -340,21 +372,21 @@ async def _peek_model(request: Request) -> tuple[str | None, bytes, AsyncIterato
             continue
         previous = len(buf)
         buf += chunk
+        scan_end = min(len(buf), _MODEL_SCAN_LIMIT)
+        if not mark_seen and previous < _MODEL_SCAN_LIMIT:
+            # Sticky, and searched only over the newly arrived bytes (up to the
+            # scan limit) plus an overlap of len(mark)-1 so a mark straddling a
+            # chunk boundary is still found — including when the very first
+            # chunk already reaches _MODEL_SCAN_LIMIT.
+            tail = buf[max(0, previous - (len(_MODEL_MARK) - 1)) : scan_end]
+            mark_seen = _MODEL_MARK in tail
         if len(buf) >= _MODEL_SCAN_LIMIT:
-            # Checked FIRST, before anything that could `continue`: a body that
+            # Checked before anything that could `continue`: a body that
             # never mentions a model must stop accumulating here and stream the
             # rest.  With this test below the mark test, such a body was read to
             # EOF — exactly the unbounded buffering this rewrite removes.
             exhausted = False
             break
-        if not mark_seen:
-            # Sticky, and searched only over the newly arrived bytes plus an
-            # overlap of len(mark)-1 so a mark straddling a chunk boundary is
-            # still found.  Re-searching the whole buffer per chunk is O(n²)
-            # over the body — at C speed, but still quadratic, and on a
-            # multi-megabyte upload that is the dominant cost of the request.
-            tail = buf[max(0, previous - (len(_MODEL_MARK) - 1)) :]
-            mark_seen = _MODEL_MARK in tail
         if not mark_seen:
             continue
         if len(buf) < next_scan_at:
@@ -369,8 +401,9 @@ async def _peek_model(request: Request) -> tuple[str | None, bytes, AsyncIterato
 
     if model is None and mark_seen and len(buf) != scanned_len:
         # The body ended (or hit the ceiling) between scheduled scans; one last
-        # look, so a small body split across chunks is not mis-routed to main.
-        model = policies.scan_model(bytes(buf)).model
+        # look, bounded by _MODEL_SCAN_LIMIT, so a large single-chunk or
+        # multi-chunk body is not mis-routed to main.
+        model = policies.scan_model(bytes(buf[:_MODEL_SCAN_LIMIT])).model
 
     return model, bytes(buf), (None if exhausted else stream)
 
@@ -438,10 +471,20 @@ async def _proxy(
         headers=request.headers,
     )
 
+    effective_floor = pol.min_output_tokens
+    if effective_floor is not None and pol.ctx <= 0:
+        log.warning(
+            "%s: skipping min_output_tokens=%s because route ctx=%s is non-positive",
+            route.model_id,
+            effective_floor,
+            pol.ctx,
+        )
+        effective_floor = None
+
     needs_body = (
         rewrite_model_to is not None
         or bool(pol.effort_overlay)
-        or bool(pol.min_output_tokens)
+        or bool(effective_floor)
         or (glm is not None and glm.needs_request_body)  # P9
     )
     content: Any
@@ -451,7 +494,7 @@ async def _proxy(
             raw,
             model_id=rewrite_model_to,
             overlay=pol.effort_overlay,
-            floor=pol.min_output_tokens,
+            floor=effective_floor,
             ctx=pol.ctx,
         )
         if glm is not None:  # P9
@@ -550,13 +593,16 @@ async def _proxy(
     )
 
 
-def _model_less_route(routes: RouteTable) -> Route | None:
+def _model_less_route(routes: RouteTable, *, path: str = "/") -> Route | None:
     """Where a request that named no model goes: the main slot if it is up,
-    otherwise any live route, otherwise nowhere."""
+    otherwise any live route (excluding pooling-only residents on chat/completion
+    endpoints), otherwise nowhere."""
     main = routes.main()
     if main is not None and main.live:
         return main
     live = routes.live_routes()
+    if _is_chat_path(path):
+        live = [r for r in live if not getattr(r, "is_pooling", False)]
     return live[0] if live else None
 
 
@@ -566,16 +612,22 @@ async def _dispatch(
     client: httpx.AsyncClient,
     glm_state: glm_policies.GlmState | None = None,  # P9
 ) -> Response:
+    if _has_invalid_path(request):
+        return _error(
+            "request path must not contain dot segments or backslashes",
+            type_="invalid_request_error",
+            code="invalid_path",
+            status=400,
+        )
     model, prefix, rest = await _peek_model(request)
 
     if model is None:
         # No model named: a GET probe (/health, /ping, /metrics), or a POST
         # that left it out.  The main slot is what "the local model" means to
         # a client that did not say — but a box with only residents up has no
-        # main slot and is not down, so any live route will answer for it.
-        # Reporting 503 there would make `doctor` and every is-server-up probe
-        # call a serving machine dead.
-        route = _model_less_route(routes)
+        # main slot and is not down, so any live route will answer for it
+        # (except pooling-only residents on chat endpoints).
+        route = _model_less_route(routes, path=request.url.path)
         if route is None:
             await _drain(rest)
             return not_running_response(None, routes.main())
@@ -647,7 +699,12 @@ def build_router(
     """
     owned = client is None
     if client is None:
-        client = httpx.AsyncClient(transport=transport, timeout=_TIMEOUT, follow_redirects=False)
+        client = httpx.AsyncClient(
+            transport=transport,
+            timeout=_TIMEOUT,
+            follow_redirects=False,
+            trust_env=False,
+        )
     router = APIRouter()
     # Not an APIRouter field; attached deliberately so the owner can close it.
     router.gateway_client = client  # type: ignore[attr-defined]

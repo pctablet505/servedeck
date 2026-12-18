@@ -31,7 +31,8 @@ WHAT THIS MODULE DOES
 
 Use it like this::
 
-    import os, sys; sys.path.insert(0, os.path.expanduser("~/Projects/servedeck"))
+    import http.client
+import os, sys; sys.path.insert(0, os.path.expanduser("~/Projects/servedeck"))
     from servedeck import batch
     n = batch.plan(prompt_tokens=7_000, output_tokens=12_000).n   # p90s of your job
     outcomes = batch.run(items, my_call, limit=n)
@@ -43,6 +44,7 @@ import it. Frozen pipelines are not changed; new code adopts it.
 
 from __future__ import annotations
 
+import http.client
 import os
 import threading
 import time
@@ -117,7 +119,7 @@ def fetch_load(url: str = DEFAULT_METRICS_URL, timeout_s: float = 5.0) -> Load |
             req.add_unredirected_header("Authorization", f"Bearer {tok.decode('ascii')}")
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             return read_load(resp.read().decode("utf-8", "replace"))
-    except (OSError, ValueError, _settings.SettingsError):
+    except (OSError, ValueError, http.client.HTTPException, _settings.SettingsError):
         return None
 
 
@@ -210,7 +212,12 @@ class Limiter:
         self.history: list[tuple[float, int, str]] = []
 
     def observe(self, load: Load | None) -> int:
-        if load is None:
+        if load is None or (
+            load.running is None
+            and load.waiting is None
+            and load.preemptions is None
+            and load.pool_tokens is None
+        ):
             return self.limit
         preempted = (
             load.preemptions is not None
@@ -344,8 +351,9 @@ def run(
     def poller() -> None:
         assert metrics_url is not None
         while not stop.wait(effective_poll_s):
-            limiter.observe(fetch(metrics_url))
+            sample = fetch(metrics_url)
             with cond:
+                limiter.observe(sample)
                 cond.notify_all()  # a grown limit admits waiting workers now
 
     threads = [threading.Thread(target=worker, daemon=True) for _ in range(min(limiter.ceiling, len(seq)))]

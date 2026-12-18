@@ -46,10 +46,14 @@ status-code check cannot tell a rival servedeck's good 200 from its own.
 Registration order in `create_app` is load-bearing — `/api/*` (including
 `legacy_page.register`), then the gateway, then the page — because
 `/v1/{path:path}` and `/{asset:path}` are catch-alls and Starlette matches in
-registration order. A same-origin middleware refuses writes to `/api/*` from a
-foreign `Origin`, since mutations take their key in the path and no body and so
-are CORS simple requests any browser tab could send; `/v1` is not covered and
-callers with no `Origin` are unaffected.
+registration order. `_security_guard` enforces a DNS-rebinding `Host` allowlist
+(extensible via `SERVEDECK_EXTRA_HOSTS`) and, when `SERVEDECK_API_TOKEN_FILE`
+is configured (mandatory on non-loopback binds), requires Bearer auth across
+API/gateway routes or an `HttpOnly` session cookie (obtained via `GET /auth/login`
+/ `POST /api/auth/login`) plus `X-Servedeck-CSRF` on cookie-authenticated writes.
+`_same_origin_only` refuses cross-site writes to `/api/*` and state-changing
+control paths using `Origin` and `Sec-Fetch-Site` headers; `/v1` stays callable
+by non-browser clients (with Bearer auth when configured).
 
 ## The registry is the source of truth
 
@@ -303,7 +307,9 @@ about to say ready.
 | `gateway.py` | The `/v1` proxy: resolve `model` → port, apply policies, stream both ways, 404/503/502 envelopes. |
 | `policies.py` | Pure byte transforms: reasoning mirror, effort overlay, output floor, model rewrite, `scan_model`. |
 | `glm_policies.py` | GLM-5.3-only client repairs (tool-tag sanitiser and kin), kept out of `policies.py` so the generic layer stays generic. |
-| `app.py` | The ASGI app: `/api/*`, the SSE hub, the poller, reconcile-after-bind, the origin guard, the page. |
+| `bootfacts.py` | Parses vLLM boot journal lines into measured memory/KV observations for `discovery`. |
+| `batch.py` | KV-aware concurrency planner and adaptive limiter for offline batch jobs against `/metrics`. |
+| `app.py` | The ASGI app: `/api/*`, browser session auth, the SSE hub, the poller, reconcile-after-bind, the security/origin guards, the page. |
 | `legacy_page.py` | v1-shaped payloads and `/api/server/*` on the v2 runtime, because v1's page is the page. |
 | `__main__.py` | `python -m servedeck`: servedeck's own logs into the journal, then uvicorn with a shutdown that closes the hub first. |
 | `cli.py` | The `servedeck` console script; control commands drive the server over HTTP, falling back to in-process `Control`. |

@@ -597,10 +597,10 @@ def test_cli_sends_bearer_and_fails_loudly_on_401_without_local_fallback(
     capsys.readouterr()
     assert _cli.main(["adopt", "--url", base]) == 0
     capsys.readouterr()
-    _cli.main(["stop", "--url", base, "alpha"])
+    assert _cli.main(["stop", "--url", base, "alpha"]) == 1
     err_stop = capsys.readouterr().err
     assert "401" not in err_stop and "acting directly" not in err_stop
-    _cli.main(["smoke", "--models-toml", str(models_path), "--url", base, "alpha"])
+    assert _cli.main(["smoke", "--models-toml", str(models_path), "--url", base, "alpha"]) == 1
     assert "401" not in capsys.readouterr().err
 
 

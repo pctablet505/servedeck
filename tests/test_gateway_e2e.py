@@ -56,10 +56,6 @@ def _upstream_reason() -> str | None:
     return None
 
 
-SKIP_REASON = _upstream_reason()
-pytestmark = pytest.mark.skipif(SKIP_REASON is not None, reason=SKIP_REASON or "")
-
-
 def _free_port() -> int:
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
@@ -81,6 +77,9 @@ def base_url():
     alias ``lfm2``, mirroring on (the model answers ``"reasoning": null`` on
     every turn, so the mirror must prove it can leave a real reply alone).
     """
+    skip_reason = _upstream_reason()
+    if skip_reason is not None:
+        pytest.skip(skip_reason)
     table = FakeRouteTable([lfm2_route(port=8007, mirror_reasoning=True)], main_name=MODEL_ID)
     router = gateway.build_router(table)
     client = router.gateway_client
@@ -259,15 +258,44 @@ def test_streaming_tool_call_round_trips(base_url):
         "tool_choice": "auto",
         "max_tokens": 200,
         "temperature": 0,
+        "stream": True,
     }
-    r = httpx.post(f"{base_url}/v1/chat/completions", json=body, timeout=180)
-    assert r.status_code == 200, r.text
-    choice = r.json()["choices"][0]
-    calls = choice["message"].get("tool_calls") or []
-    assert calls, f"no tool call in {choice}"
-    assert calls[0]["function"]["name"] == "get_weather"
-    assert json.loads(calls[0]["function"]["arguments"])["city"].lower().startswith("paris")
-    assert choice["finish_reason"] == "tool_calls"
+    raw_chunks: list[bytes] = []
+    with httpx.stream("POST", f"{base_url}/v1/chat/completions", json=body, timeout=180) as r:
+        assert r.status_code == 200, r.read().decode("utf-8", errors="replace")
+        assert r.headers["content-type"].startswith("text/event-stream")
+        for chunk in r.iter_bytes():
+            if chunk:
+                raw_chunks.append(chunk)
+
+    raw = b"".join(raw_chunks)
+    assert raw.rstrip().endswith(b"data: [DONE]")
+    assembled: dict[int, dict[str, str]] = {}
+    finish_reason: str | None = None
+    for line in raw.split(b"\n"):
+        if not line.startswith(b"data: "):
+            continue
+        payload = line[6:].strip()
+        if not payload or payload == b"[DONE]":
+            continue
+        frame = json.loads(payload)
+        for ch in frame.get("choices") or []:
+            if ch.get("finish_reason"):
+                finish_reason = ch["finish_reason"]
+            for tc in (ch.get("delta") or {}).get("tool_calls") or []:
+                idx = int(tc.get("index", 0))
+                slot = assembled.setdefault(idx, {"name": "", "arguments": ""})
+                fn = tc.get("function") or {}
+                if fn.get("name"):
+                    slot["name"] += fn["name"]
+                if fn.get("arguments"):
+                    slot["arguments"] += fn["arguments"]
+
+    assert assembled, f"no streamed tool_calls in {raw!r}"
+    first = assembled[min(assembled)]
+    assert first["name"] == "get_weather"
+    assert json.loads(first["arguments"])["city"].lower().startswith("paris")
+    assert finish_reason == "tool_calls"
 
 
 def test_a_chunked_request_body_is_accepted_by_the_real_server(base_url):

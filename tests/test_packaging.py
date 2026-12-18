@@ -14,7 +14,11 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 UNIT = ROOT / "systemd" / "servedeck.service"
-DOCS = sorted((ROOT / "docs").glob("*.md")) + [ROOT / "README.md"]
+DOCS = sorted(
+    p
+    for p in (ROOT / "docs").rglob("*.md")
+    if "imported-2026-09" not in p.relative_to(ROOT / "docs").parts
+) + [ROOT / "README.md"]
 
 #: Directives systemd genuinely allows more than once in one section.
 _REPEATABLE = {

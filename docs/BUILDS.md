@@ -10,7 +10,7 @@ Every model in `models.toml` names a `build`, and every build is one venv. Two a
 | build | venv | vLLM | serves | source |
 |---|---|---|---|---|
 | `stock` | `~/Projects/local_llm/.venv-llm-029` | `0.29.0` | `qwen27b`, `lfm2` | plain PyPI wheel, no patches |
-| `stock032` | `~/Projects/local_llm/.venv-llm-032` | `0.32.0` | `ornith` | plain PyPI wheel, no patches, plus FlashInfer's prebuilt sm120f kernels (`builds/stock032/MANIFEST.toml`) |
+| `stock032` | `~/Projects/local_llm/.venv-llm-032` | `0.32.0` | `ornith`, `kb-emb-qwen3-8b`, `kb-rr-qwen3-4b` | plain PyPI wheel, no patches, plus FlashInfer's prebuilt sm120f kernels (`builds/stock032/MANIFEST.toml`) |
 | `qwen38next` | `~/Projects/vllm-qwen38next/.venv-next` | `0.29.0.dev0+qwen38next.cu132` | `flashnext`, `fp4local` (overlay, below) | editable install of `~/Projects/vllm-qwen38next/src`, branch `release/qwen38next_offload` at `95dc96d1d` |
 | `glm53` | `~/Projects/vllm-glm53/.venv-glm53` | `0.29.0.dev0+glm53.cu132` | `glm53` | editable install of `~/Projects/vllm-glm53/src`, branch `glm53` at `878631b60` |
 
@@ -65,10 +65,10 @@ Both forks' serve scripts recreate `lib64` if it is missing (`serve.sh:66-71`, `
 **Nothing runs `check.sh` automatically.** `tests/test_builds.py` parses every `MANIFEST.toml`, cross-checks `[models.*].build` against `[builds]`, asserts every listed patch file exists, and runs `check.sh --help` and `build.sh --dry-run` — it never runs the real check, because that needs the live venvs. Run it by hand after touching a fork, and before trusting a `MANIFEST.toml`:
 
 ```bash
-for b in stock qwen38next glm53; do bash ~/Projects/servedeck/builds/$b/check.sh; done
+for b in stock stock032 qwen38next glm53; do bash ~/Projects/servedeck/builds/$b/check.sh; done
 ```
 
-State on 2026-09-18: all three pass, including both exported diffs hash-matching in both forks and all six excluded branches still unmerged.
+State on 2026-09-18: `stock`, `qwen38next`, and `glm53` passed, including both exported diffs hash-matching in both forks and all six excluded branches still unmerged (`stock032` was added 2026-10-22).
 
 The rule is: change the checkout, re-export, re-run `check.sh`. Editing a `.patch` by hand, or fixing the checkout without re-exporting, is exactly the drift `check.sh` exists to catch.
 

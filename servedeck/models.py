@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import re
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -42,6 +42,7 @@ __all__ = [
     "Registry",
     "Resolved",
     "load",
+    "is_pooling_flags",
     "render_argv",
     "render_env",
     "native_ctx",
@@ -62,6 +63,33 @@ _KEY_RE = re.compile(r"^[a-z0-9-]+$")
 #: shell's, so anything a model's own tooling shells out to (env, sh, coreutils)
 #: must be reachable from an explicit, self-sufficient PATH.
 _SYSTEM_PATH_DIRS = ("/usr/local/bin", "/usr/bin", "/bin")
+
+#: ``--convert`` / ``--task`` values with which vLLM serves a checkpoint as a
+#: pooling model (embedder, classifier, reward, reranker) instead of chat.
+_POOLING_CONVERTS: frozenset[str] = frozenset({"embed", "classify", "reward"})
+_POOLING_TASKS: frozenset[str] = frozenset({"embed", "classify", "reward", "score"})
+#: Reserved gateway slot aliases (see ``routes.MAIN_ALIASES``).
+_RESERVED_MODEL_NAMES: frozenset[str] = frozenset({"main", "local"})
+
+
+def _flag_value(flags: Sequence[str], name: str) -> str | None:
+    """Last value assigned to ``name`` via ``name value`` or ``name=value``."""
+    value: str | None = None
+    for i, arg in enumerate(flags):
+        if arg == name and i + 1 < len(flags):
+            value = flags[i + 1]
+        elif arg.startswith(name + "="):
+            value = arg[len(name) + 1 :]
+    return value
+
+
+def is_pooling_flags(flags: Sequence[str]) -> bool:
+    """True when vLLM flags serve a pooling model rather than a chat model."""
+    return (
+        _flag_value(flags, "--runner") == "pooling"
+        or _flag_value(flags, "--convert") in _POOLING_CONVERTS
+        or _flag_value(flags, "--task") in _POOLING_TASKS
+    )
 
 
 class RegistryError(Exception):
@@ -173,6 +201,11 @@ class Model:
         has ever used for this model, in the order they should appear on the vLLM
         command line and in ``GET /v1/models``."""
         return [self.id, *self.aliases, *self.presets.keys()]
+
+    @property
+    def is_pooling(self) -> bool:
+        """True when this model's flags configure a pooling runner/task."""
+        return is_pooling_flags(self.flags)
 
 
 @dataclass(frozen=True)
@@ -352,6 +385,8 @@ def _load_model(key: str, raw: dict[str, Any], defaults_env: dict[str, str]) -> 
         raise RegistryError(f"models.{key}.presets must be a table")
     presets: dict[str, dict[str, Any]] = {}
     for pname, overlay in presets_raw.items():
+        if not isinstance(pname, str) or not pname.strip():
+            raise RegistryError(f"models.{key}.presets: preset name must be a non-empty string, got {pname!r}")
         if not isinstance(overlay, dict):
             raise RegistryError(f"models.{key}.presets.{pname} must be a table")
         presets[pname] = dict(overlay)
@@ -387,6 +422,11 @@ def _load_model(key: str, raw: dict[str, Any], defaults_env: dict[str, str]) -> 
             f"models.{key}: min_output_tokens ({min_out}) > max_output_tokens ({max_out})"
         )
 
+    aliases = _as_str_tuple(raw.get("aliases"), f"models.{key}.aliases")
+    for alias in aliases:
+        if not alias.strip():
+            raise RegistryError(f"models.{key}.aliases must not contain empty strings, got {alias!r}")
+
     return Model(
         key=key,
         id=_as_nonempty_str(raw["id"], f"models.{key}.id"),
@@ -395,7 +435,7 @@ def _load_model(key: str, raw: dict[str, Any], defaults_env: dict[str, str]) -> 
         port=_as_int(raw["port"], f"models.{key}.port", minimum=1, maximum=65535),
         build=_as_nonempty_str(raw["build"], f"models.{key}.build"),
         ctx=ctx,
-        aliases=_as_str_tuple(raw.get("aliases"), f"models.{key}.aliases"),
+        aliases=aliases,
         reasoning=reasoning,
         tools=tools,
         flags=_as_str_tuple(raw.get("flags"), f"models.{key}.flags"),
@@ -444,12 +484,20 @@ def _validate(models: dict[str, Model], gpu: GPU, builds: dict[str, Build]) -> N
                 f"models.{key}: key must match {_KEY_RE.pattern!r} (it becomes "
                 f"the unit name model-{key})"
             )
+        if key in _RESERVED_MODEL_NAMES:
+            raise RegistryError(
+                f"models.{key}: key {key!r} is reserved for the main-slot gateway alias"
+            )
 
     # -- names: id/alias/preset unique across the whole file, and a preset must
     # not shadow an id/alias (its own model's, or any other model's).
     owners: dict[str, tuple[str, str]] = {}  # name -> (model_key, kind)
 
     def claim(name: str, kind: str, model_key: str) -> None:
+        if name in _RESERVED_MODEL_NAMES:
+            raise RegistryError(
+                f"models.{model_key}: {kind} {name!r} is reserved for the main-slot gateway alias"
+            )
         prior = owners.get(name)
         if prior is None:
             owners[name] = (model_key, kind)
@@ -596,12 +644,14 @@ def native_ctx(repo: str, hub_dir: str | Path | None = None) -> int:
         )
     raw_tc = cfg.get("text_config")
     text_config: Mapping[str, Any] = raw_tc if isinstance(raw_tc, dict) else cfg
-    value = text_config.get("max_position_embeddings") or cfg.get("max_position_embeddings")
-    if not value:
+    value = text_config.get("max_position_embeddings")
+    if value is None:
+        value = cfg.get("max_position_embeddings")
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise RegistryError(
-            f"native_ctx({repo!r}): config.json has no max_position_embeddings"
+            f"native_ctx({repo!r}): config.json has invalid or missing max_position_embeddings: {value!r}"
         )
-    return int(value)
+    return value
 
 
 # --------------------------------------------------------------------------- #

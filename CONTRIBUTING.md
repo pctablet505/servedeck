@@ -48,7 +48,7 @@ servedeck wire --apply        # rewrite the client configs (no flag = dry-run di
 ```
 
 `start`, `stop`, `switch`, `log` and `adopt` drive the running dashboard over HTTP and fall back to the same
-supervisor in-process when it is down, saying which on the first line. `models`, `adopt`, `log` and `smoke` also
+supervisor in-process when it is down, saying which on the first line. `models`, `adopt`, `log`, `smoke`, and `gpu-log` also
 exist. None of the verbs take tuning flags: `switch flashnext` launches at the `util` and context that
 `models.toml` pins. To launch at other values, use the page's **Configure** panel.
 
@@ -91,7 +91,7 @@ as part of a normal check. How to contribute: [CONTRIBUTING.md](CONTRIBUTING.md)
 | --- | --- |
 | Use it | [Operations](https://servedeck.rlalphalabs.com/operations/) · [Clients](https://servedeck.rlalphalabs.com/clients/) · [Configuration](https://servedeck.rlalphalabs.com/configuration/) |
 | How it is built | [Architecture](https://servedeck.rlalphalabs.com/architecture/) · [Builds](https://servedeck.rlalphalabs.com/builds/) · [Host](https://servedeck.rlalphalabs.com/host/) · [Decisions](https://servedeck.rlalphalabs.com/decisions/) |
-| Each model, measured | [Flash-Next](https://servedeck.rlalphalabs.com/models/flashnext/) · [Qwen3.8-27B](https://servedeck.rlalphalabs.com/models/qwen27b/) · [GLM-5.3](https://servedeck.rlalphalabs.com/models/glm53/) · [LFM2.5-350M](https://servedeck.rlalphalabs.com/models/lfm2/) |
+| Each model, measured | [Ornith-1.5-122B](https://servedeck.rlalphalabs.com/models/ornith/) · [Flash-Next](https://servedeck.rlalphalabs.com/models/flashnext/) · [Qwen3.8-27B](https://servedeck.rlalphalabs.com/models/qwen27b/) · [GLM-5.3](https://servedeck.rlalphalabs.com/models/glm53/) · [LFM2.5-350M](https://servedeck.rlalphalabs.com/models/lfm2/) |
 
 ## Review & Verification Gate
 

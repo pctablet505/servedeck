@@ -48,8 +48,8 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-# The dashboard's static files sit outside the package directory, so they are
-# declared here rather than as package-data (which cannot reach "../").
+# Package discovery is explicit; the dashboard's static files live inside
+# servedeck/web/ and are shipped via package-data below.
 packages = ["servedeck"]
 
 [tool.setuptools.package-data]
