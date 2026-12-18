@@ -1893,8 +1893,9 @@ def test_linux_state_reflects_live_busy_and_refreshes_stale_post_mutation_state(
         already_live=(), started=(), refused=(), booting=()
     )
 
-    async def _probe_ok(_url: str) -> tuple[bool, str | None]:
-        return True, rt5.instance_id
+    async def _probe_ok(*_a: Any, **_kw: Any) -> bool:
+        return True
 
-    asyncio.run(_app._reconcile_after_bind(rt5, probe=_probe_ok, interval_s=0.001, timeout_s=1.0))
+    monkeypatch.setattr(_app, "_own_port_answers", _probe_ok)
+    asyncio.run(_app._reconcile_after_bind(rt5, interval_s=0.001, timeout_s=1.0))
     assert rt5.completed_mutation_epoch == rt5.mutation_epoch and rt5.completed_mutation_epoch > 0
