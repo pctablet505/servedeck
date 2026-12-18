@@ -247,6 +247,8 @@ def default_runner(timeout_s: float = DEFAULT_TIMEOUT_S) -> Runner:
             raise UnitError(f"{argv[0]}: not found on PATH") from exc
         except subprocess.TimeoutExpired as exc:
             raise UnitError(f"{' '.join(argv)}: timed out after {timeout_s}s") from exc
+        except OSError as exc:
+            raise UnitError(f"{argv[0]}: {exc}") from exc
 
     return _run
 

@@ -604,7 +604,12 @@ def _mixed_sentence(beside: dict[int, int], full_ctx: int) -> str | None:
     return "; ".join(parts)
 
 
-async def build_state(rt: Runtime, *, commit_live: bool = True) -> dict[str, Any]:
+_UNSET: Any = object()
+
+
+async def build_state(
+    rt: Runtime, *, commit_live: bool = True, busy: Any = _UNSET
+) -> dict[str, Any]:
     """The one JSON document the page renders from.
 
     Every field is either a registry fact, a systemd fact, or a number the
@@ -688,13 +693,14 @@ async def build_state(rt: Runtime, *, commit_live: bool = True) -> dict[str, Any
             rt.registry.models[main_key], "--max-num-seqs"
         )
 
+    effective_busy = rt.busy if busy is _UNSET else busy
     state = {
         "generated_at": time.time(),
         "gateway_url": rt.settings.gateway_url,
         "unit_prefix": rt.settings.unit_prefix,
         "gpu": facts["gpu"],
         "desired": {"main": desired.main, "residents": list(desired.residents)},
-        "busy": rt.busy,
+        "busy": effective_busy,
         "models": model_rows,
         "unknown_units": unknown_units,
         "headroom": _headroom(
@@ -715,7 +721,7 @@ async def build_state(rt: Runtime, *, commit_live: bool = True) -> dict[str, Any
                 registry=rt.registry,
                 state=state,
                 boot=rt.boot,
-                busy=rt.busy,
+                busy=effective_busy,
                 main_key=main_key,
                 main_ctx=main_ctx,
                 main_snapshot=main_snapshot,
@@ -1281,7 +1287,10 @@ _DEFAULT_PROXY_PORTS = frozenset({80, 443})
 _SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
     ("X-Content-Type-Options", "nosniff"),
     ("X-Frame-Options", "DENY"),
-    ("Referrer-Policy", "no-referrer"),
+    # `same-origin` (not `no-referrer`): omits Referer on every cross-origin
+    # request while letting Chromium send the real same-origin `Origin` header
+    # on `<form method="post" action="/api/auth/login">` instead of `Origin: null`.
+    ("Referrer-Policy", "same-origin"),
     ("Permissions-Policy", "camera=(), microphone=(), geolocation=()"),
 )
 _DASHBOARD_CSP = (
@@ -1976,6 +1985,9 @@ async def _run_mutation(
         except Exception as exc:  # noqa: BLE001 - a failed mutation is a notice
             log.exception("%s failed", label)
             rt.boot.finish(failed=True)
+            post_err_state: dict[str, Any] | None = None
+            with contextlib.suppress(Exception):
+                post_err_state = await build_state(rt, busy=None)
             rt.hub.publish(
                 "notice",
                 {
@@ -1985,38 +1997,58 @@ async def _run_mutation(
                     "key": key or None,
                 },
             )
+            if post_err_state is not None:
+                rt.state = post_err_state
+                rt.hub.publish("state", post_err_state)
             return
         else:
-            # Refresh liveness BEFORE announcing: a client acts on the notice at
-            # once, and the precheck and the gateway both judge it by this
-            # snapshot. Announced first, a start sent on "stopped" was refused
-            # 409 already_live by the unit just stopped, and a request sent on
-            # "ready" got 503 "still starting" (2026-10-18).
+            # Refresh liveness and rebuild `/api/state` BEFORE announcing and
+            # clearing `busy` (with zero `await` between announce, state install,
+            # and busy clear): a client acting on the notice or polling
+            # `/api/state` once `busy` clears immediately sees post-mutation
+            # routes and state instead of stale pre-mutation rows.
             rt.mutation_epoch += 1
             with contextlib.suppress(Exception):
                 await asyncio.to_thread(rt.routes.refresh)
-            _publish_result(rt.hub, label, result, boot=rt.boot)
+            _finish_boot_for_result(result, rt.boot)
+            post_state: dict[str, Any] | None = None
+            with contextlib.suppress(Exception):
+                post_state = await build_state(rt, busy=None)
+            _publish_result(rt.hub, label, result, boot=None)
+            if post_state is not None:
+                rt.state = post_state
+                rt.hub.publish("state", post_state)
         finally:
             # `else` runs before `finally`, and the except branch publishes
-            # before returning, so every exit path has announced its outcome by
-            # the time `busy` clears. That ordering is the whole fix.
+            # before returning, so every exit path has announced its outcome and
+            # installed fresh state by the time `busy` clears.
             rt.aborted_mutations.discard(mut_id)
             rt.busy = None
             rt.mutation_epoch += 1
-    epoch_after = rt.mutation_epoch
-    with contextlib.suppress(Exception):
-        state = await build_state(rt)
-        if epoch_after == rt.mutation_epoch:
-            rt.state = state
-            rt.hub.publish("state", state)
+
+
+def _finish_boot_for_result(result: Any, boot: _legacy.BootTracker | None) -> None:
+    if boot is None:
+        return
+    if isinstance(result, _control.Refusal):
+        boot.finish(clear=True)
+    elif isinstance(result, _control.StartResult):
+        aborted = not result.ready and result.aborted
+        if aborted:
+            boot.finish(clear=True)
+        elif not result.ready:
+            boot.finish(failed=True)
+    elif isinstance(result, _control.StopResult):
+        boot.finish(clear=True)
+    elif isinstance(result, _control.SwitchResult):
+        _finish_boot_for_result(result.started, boot)
 
 
 def _publish_result(
     hub: Hub, label: str, result: Any, *, boot: _legacy.BootTracker | None = None
 ) -> None:
+    _finish_boot_for_result(result, boot)
     if isinstance(result, _control.Refusal):
-        if boot is not None:
-            boot.finish(clear=True)
         hub.publish(
             "notice",
             {
@@ -2030,11 +2062,6 @@ def _publish_result(
         return
     if isinstance(result, _control.StartResult):
         aborted = not result.ready and result.aborted
-        if boot is not None:
-            if aborted:
-                boot.finish(clear=True)
-            elif not result.ready:
-                boot.finish(failed=True)
         hub.publish(
             "notice",
             {
@@ -2052,8 +2079,6 @@ def _publish_result(
         )
         return
     if isinstance(result, _control.StopResult):
-        if boot is not None:
-            boot.finish(clear=True)
         hub.publish(
             "notice",
             {
@@ -2068,7 +2093,7 @@ def _publish_result(
         )
         return
     if isinstance(result, _control.SwitchResult):
-        _publish_result(hub, label, result.started, boot=boot)
+        _publish_result(hub, label, result.started, boot=None)
         return
     if isinstance(result, _control.Adoption):
         hub.publish(
@@ -2548,6 +2573,8 @@ def _register_api(app: FastAPI, rt: Runtime) -> None:
         if not rt.state:
             rt.state = await build_state(rt)
             rt.first_state.set()
+        if rt.state.get("busy") != rt.busy:
+            return {**rt.state, "busy": rt.busy}
         return rt.state
 
     @app.get("/api/models")

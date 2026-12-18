@@ -6,6 +6,8 @@ the only two ports the hard rules allow this test suite to touch.
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -464,15 +466,33 @@ def test_check_model_units_list_failure_is_reported_not_raised():
     assert "could not list model-* units" in results[0].detail
 
 
-@pytest.mark.skipif(__import__("shutil").which("systemctl") is None, reason="needs systemctl")
+def _has_user_systemd_bus() -> bool:
+    if shutil.which("systemctl") is None:
+        return False
+    xdg = os.environ.get("XDG_RUNTIME_DIR", "")
+    return bool(os.environ.get("DBUS_SESSION_BUS_ADDRESS") or (xdg and (Path(xdg) / "bus").exists()))
+
+
+@pytest.mark.skipif(not _has_user_systemd_bus(), reason="needs systemctl user bus")
 def test_check_model_units_live_real_systemctl():
     """Against the box's OWN systemctl --user (read-only `list-units`, never
     start/stop/enable/disable — the same carve-out the live :8007/:8010 GETs
-    use). No model-* unit exists yet on this box (P1-P4's supervisor has never
-    launched one), so every registry model is expected 'not running'."""
+    use). Every registry model must be reported cleanly; if the host happens to
+    be running an extra `model-*` unit from another branch/config, doctor must
+    surface it as a stray failure rather than crashing."""
     reg = models.load(REPO_ROOT / "models.toml")
     results = doctor.check_model_units(reg)
-    assert all(r.ok for r in results), results
+    by_name = {r.name: r for r in results}
+    assert "model units" not in by_name, results
+    known = {f"unit (model-{key})" for key in reg.models}
+    for name in known:
+        assert name in by_name, results
+        assert by_name[name].ok is True, by_name[name]
+        assert by_name[name].detail in ("running", "not running"), by_name[name]
+    for r in results:
+        if r.name not in known:
+            assert r.ok is False, r
+            assert "is a live unit, but models.toml has no model with key" in r.detail, r
 
 
 # --------------------------------------------------------------------------- #

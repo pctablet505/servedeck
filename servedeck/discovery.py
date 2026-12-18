@@ -690,7 +690,7 @@ def resolve_inputs(
     kv_cache_dtype: str | None = None,
     mamba_ssm_dtype: str | None = None,
     model_key: str | None = None,
-    discovered: list[DiscoveredModel] | None = None,
+    discovered: list[ModelEntry] | None = None,
 ) -> ResolvedInputs:
     """Three-tier lookup (SPEC §4):
 

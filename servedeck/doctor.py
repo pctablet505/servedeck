@@ -430,11 +430,13 @@ def check_model_units(
         "--plain",
         f"{prefix}*",
     ]
-    runner = run or _units._default_run
+    runner = run or _units.default_runner()
     try:
         proc = runner(argv)
         if proc.returncode != 0:
-            raise _units.UnitError((proc.stderr or proc.stdout or "").strip() or f"exit {proc.returncode}")
+            err = (proc.stderr or proc.stdout or "").strip()
+            if err:
+                raise _units.UnitError(err)
     except _units.UnitError as e:
         return [CheckResult("model units", False, f"could not list {prefix}* units: {e}")]
 
@@ -444,7 +446,9 @@ def check_model_units(
         parts = raw_line.split()
         if not parts:
             continue
-        unit_name = parts[0].removesuffix(".service")
+        if parts[0] in ("●", "*") and len(parts) > 1:
+            parts = parts[1:]
+        unit_name = parts[0].lstrip("●*").removesuffix(".service")
         if not unit_name.startswith(prefix):
             continue
         active_state = parts[2] if len(parts) >= 3 else "active"

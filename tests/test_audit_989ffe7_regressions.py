@@ -10,14 +10,12 @@ from __future__ import annotations
 import asyncio
 import http.client
 import json
-import math
 import os
 import re
 import shutil
 import subprocess
-import threading
 import time
-from dataclasses import dataclass
+import typing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -29,7 +27,6 @@ from fastapi.testclient import TestClient
 from servedeck import __main__ as _main
 from servedeck import app as _app
 from servedeck import batch as _batch
-from servedeck import bootfacts as _bootfacts
 from servedeck import capacity as _capacity
 from servedeck import cli as _cli
 from servedeck import control as _control
@@ -45,7 +42,6 @@ from servedeck import limits as _limits
 from servedeck import metrics as _metrics
 from servedeck import models as _models
 from servedeck import policies as _policies
-from servedeck import routes as _routes
 from servedeck import settings as _settings
 from servedeck import telemetry as _telemetry
 from servedeck import units as _units
@@ -939,8 +935,7 @@ def test_h10_m10_legacy_stop_isolation_and_comparable_volatile_stripping(
 ) -> None:
     _mock_runtime_probes(monkeypatch)
     cfg = _make_settings(tmp_path)
-    app = _app.create_app(cfg, reconcile=False, poll=False)
-    rt = app.state.rt
+    _app.create_app(cfg, reconcile=False, poll=False)
 
     # M10: _comparable ignores volatile top-level uptime_s, server_uptime_s, gpu, vllm, boot.elapsed_s
     doc1 = {
@@ -1614,3 +1609,147 @@ def test_egm_w1_tier1_resolve_inputs_downgrades_trust_on_kv_fallback(tmp_path: P
     assert res.weights_source == "measured"
     assert res.kv_source == "estimated"
     assert res.trust == "estimated"
+
+
+def test_linux_doctor_check_model_units_uses_default_runner_when_run_is_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """check_model_units(reg) with default run=None must call units.default_runner()
+    (not a nonexistent _units._default_run attribute) so live `servedeck doctor`
+    works on Linux."""
+    cfg = _make_settings(tmp_path)
+    reg = _models.load(cfg.models_path)
+    seen_argvs: list[list[str]] = []
+
+    def fake_runner(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        seen_argvs.append(list(argv))
+        return subprocess.CompletedProcess(
+            args=list(argv),
+            returncode=0,
+            stdout="sd-test-alpha.service loaded active running Alpha\n",
+            stderr="",
+        )
+
+    orig_default = _units.default_runner
+    monkeypatch.setattr(_units, "default_runner", lambda timeout_s=10.0: fake_runner)
+    rows = _doctor.check_model_units(reg, unit_prefix="sd-test-")
+    assert seen_argvs and seen_argvs[0][0] == "systemctl"
+    by_name = {r.name: r for r in rows}
+    assert by_name["unit (sd-test-alpha)"].ok is True
+    assert by_name["unit (sd-test-alpha)"].detail == "running"
+
+    # Silent nonzero exit with empty stdout+stderr (older systemd glob no-match) -> empty, not error
+    empty_rc1 = lambda argv: subprocess.CompletedProcess(list(argv), 1, "", "")
+    rows_empty = _doctor.check_model_units(reg, run=empty_rc1, unit_prefix="sd-test-")
+    assert all(r.ok and r.detail == "not running" for r in rows_empty), rows_empty
+
+    # Non-empty stderr nonzero exit -> reported as failure, not raised
+    err_rc1 = lambda argv: subprocess.CompletedProcess(list(argv), 1, "", "Failed to connect to bus")
+    rows_err = _doctor.check_model_units(reg, run=err_rc1, unit_prefix="sd-test-")
+    assert len(rows_err) == 1 and rows_err[0].ok is False and "Failed to connect" in rows_err[0].detail
+
+    # Leading bullet glyph (attached or space-separated) still parses unit name & failed state
+    bullet_run = lambda argv: subprocess.CompletedProcess(
+        list(argv), 0, "● sd-test-alpha.service loaded failed failed Alpha\n", ""
+    )
+    rows_bullet = _doctor.check_model_units(reg, run=bullet_run, unit_prefix="sd-test-")
+    by_bullet = {r.name: r for r in rows_bullet}
+    assert by_bullet["unit (sd-test-alpha)"].ok is False
+    assert "failed" in by_bullet["unit (sd-test-alpha)"].detail
+
+    # default_runner() wraps non-FileNotFoundError OSError (e.g. PermissionError) as UnitError
+    def boom_run(*a: Any, **kw: Any) -> Any:
+        raise PermissionError("permission denied")
+
+    monkeypatch.setattr(_units, "default_runner", orig_default)
+    monkeypatch.setattr(_units.subprocess, "run", boom_run)
+    rows_perm = _doctor.check_model_units(reg, unit_prefix="sd-test-")
+    assert len(rows_perm) == 1 and rows_perm[0].ok is False and "permission denied" in rows_perm[0].detail
+
+
+def test_linux_browser_login_uses_same_origin_referrer_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Chromium sends `Origin: null` on HTML `<form method=post>` when a document
+    carries `Referrer-Policy: no-referrer`, causing `_same_origin_only` to reject
+    every real browser sign-in with 403 cross_origin. `same-origin` preserves
+    zero cross-origin referer leakage while keeping same-origin form POSTs working."""
+    _mock_runtime_probes(monkeypatch)
+    token = "S" * 48
+    cfg = _make_settings(tmp_path, host="127.0.0.1", port=8010, token=token)
+    app = _app.create_app(cfg, reconcile=False, poll=False)
+    with TestClient(app, base_url="http://127.0.0.1:8010") as client:
+        r_root = client.get("/", headers={"Accept": "text/html"})
+        assert r_root.status_code == 401
+        assert r_root.headers.get("referrer-policy") == "same-origin"
+        r_login = client.get("/auth/login")
+        assert r_login.status_code == 200
+        assert r_login.headers.get("referrer-policy") == "same-origin"
+
+
+def test_linux_discovery_resolve_inputs_type_hints_resolve() -> None:
+    """resolve_inputs() type annotations must reference real symbols (`ModelEntry`,
+    not undefined `DiscoveredModel`) so runtime introspection / type checking succeeds."""
+    hints = typing.get_type_hints(_discovery.resolve_inputs)
+    assert hints["discovered"] == (list[_discovery.ModelEntry] | None)
+
+
+def test_linux_state_reflects_live_busy_and_refreshes_before_busy_clears(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`/api/state` must expose live `rt.busy` immediately after `_claim()`, and
+    `_run_mutation` must install the refreshed post-mutation `rt.state` BEFORE
+    clearing `rt.busy` so a subsequent caller never reads stale pre-stop state."""
+    _mock_runtime_probes(monkeypatch)
+    token = "T" * 48
+    cfg = _make_settings(tmp_path, host="127.0.0.1", port=8010, token=token)
+    app = _app.create_app(cfg, reconcile=False, poll=False)
+    rt = app.state.rt
+
+    # 1. `/api/state` overlays live `rt.busy` immediately after `_claim()`
+    rt.state = {"models": [{"key": "alpha", "live": True, "ready": True}], "busy": None}
+    _app._claim(rt, "stop", "alpha", "stop alpha")
+    with TestClient(app, base_url="http://127.0.0.1:8010") as client:
+        resp = client.get("/api/state", headers={"Authorization": f"Bearer {token}"})
+        assert resp.status_code == 200
+        doc = resp.json()
+        assert doc["busy"] == {"action": "stop", "key": "alpha", "label": "stop alpha"}
+
+    # 2. When `_run_mutation` finishes `rt.lock` and clears `rt.busy`, `rt.state`
+    # must ALREADY reflect post-mutation liveness (not still `live=True` while
+    # `build_state` runs outside the lock).
+    rt.busy = None
+    rt.state = {"models": [{"key": "alpha", "live": True, "ready": True}], "busy": None}
+    state_when_lock_released: list[dict[str, Any]] = []
+
+    async def _run_and_probe() -> None:
+        orig_build = _app.build_state
+
+        async def slow_build(runtime: Any, **kw: Any) -> dict[str, Any]:
+            await asyncio.sleep(0.05)
+            return await orig_build(runtime, **kw)
+
+        monkeypatch.setattr(_app, "build_state", slow_build)
+        mut_id = _app._claim(rt, "stop", "alpha", "stop alpha")
+        task = asyncio.create_task(
+            _app._run_mutation(
+                rt,
+                "stop alpha",
+                lambda: _control.StopResult(key="alpha", unit="model-alpha", was_live=True),
+                action="stop",
+                key="alpha",
+                mutation_id=mut_id,
+            )
+        )
+        # Wait until `_run_mutation` has entered and exited `rt.lock` (busy cleared)
+        deadline = time.monotonic() + 2.0
+        while rt.busy is not None and time.monotonic() < deadline:
+            await asyncio.sleep(0.005)
+        state_when_lock_released.append(dict(rt.state))
+        await task
+
+    asyncio.run(_run_and_probe())
+    assert state_when_lock_released
+    alpha_row = next(m for m in state_when_lock_released[0]["models"] if m["key"] == "alpha")
+    assert alpha_row["live"] is False, f"stale rt.state observed after busy cleared: {alpha_row}"
+    assert state_when_lock_released[0]["busy"] is None
