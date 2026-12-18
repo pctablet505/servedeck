@@ -215,6 +215,15 @@ def server(workspace):
         assert elapsed < 5.0, f"shutdown took {elapsed:.1f}s with an SSE stream open"
 
 
+def _unit_gone_safe() -> bool:
+    """Non-throwing wrapper around ``_units.gone`` for best-effort failure
+    teardown so a transient systemd hiccup never masks an original test failure."""
+    try:
+        return _units.gone(STUB_UNIT)
+    except _units.UnitError:
+        return False
+
+
 @pytest.fixture(autouse=True)
 def _stub_is_stopped_between_tests(server):
     """Leave the stub stopped, before AND after every test.
@@ -226,7 +235,7 @@ def _stub_is_stopped_between_tests(server):
     yield
     with contextlib.suppress(Exception):
         wait_until(lambda: state().get("busy") is None, 30)
-    if not _units.gone(STUB_UNIT):
+    if not _unit_gone_safe():
         accepted = False
         with contextlib.suppress(Exception):
             resp = httpx.post(f"{BASE}/api/models/stub/stop", timeout=10.0)
@@ -234,7 +243,7 @@ def _stub_is_stopped_between_tests(server):
         if not accepted:
             with contextlib.suppress(_units.UnitError):
                 _units.stop(STUB_UNIT, timeout_s=60)
-        wait_until(lambda: _units.gone(STUB_UNIT), 60)
+        wait_until(_unit_gone_safe, 60)
     with contextlib.suppress(Exception):
         wait_until(lambda: state().get("busy") is None, 30)
 
@@ -418,14 +427,14 @@ def _stop_stub_cleanly() -> None:
         with contextlib.suppress(Exception):
             wait_until(lambda: state().get("busy") is None, 30)
         accepted = False
-        if not _units.gone(STUB_UNIT):
+        if not _unit_gone_safe():
             with contextlib.suppress(Exception):
                 resp = httpx.post(f"{BASE}/api/models/stub/stop", timeout=10.0)
                 accepted = resp.status_code == 202
             if not accepted:
                 with contextlib.suppress(_units.UnitError):
                     _units.stop(STUB_UNIT, timeout_s=60)
-            wait_until(lambda: _units.gone(STUB_UNIT), 60)
+            wait_until(_unit_gone_safe, 60)
         return
     try:
         assert wait_until(lambda: state().get("busy") is None, 30), state().get("busy")
@@ -434,7 +443,7 @@ def _stop_stub_cleanly() -> None:
         assert wait_until(lambda: _units.gone(STUB_UNIT), 60), "sd-test-stub did not stop"
         assert wait_until(lambda: state().get("busy") is None, 30), state().get("busy")
     except BaseException:
-        if not _units.gone(STUB_UNIT):
+        if not _unit_gone_safe():
             with contextlib.suppress(_units.UnitError):
                 _units.stop(STUB_UNIT, timeout_s=60)
         raise

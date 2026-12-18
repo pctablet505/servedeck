@@ -832,6 +832,32 @@ def _comparable(doc: dict[str, Any]) -> str:
 # ==========================================================================
 
 
+def _install_state(
+    rt: Runtime,
+    fresh: dict[str, Any],
+    epoch_before: int,
+    *,
+    always_publish: bool = False,
+) -> bool:
+    """Atomically install ``fresh`` into ``rt.state`` when ``epoch_before`` is
+    at least as new as both the latest completed mutation and the currently
+    installed state (or when no state exists yet). Publishes an SSE ``state``
+    frame whenever the comparable state changed so on-demand ``/api/state``
+    refreshes never suppress ``_poll_loop``'s broadcast."""
+    min_epoch = max(rt.completed_mutation_epoch, rt.state_epoch)
+    if rt.state and epoch_before < min_epoch:
+        return False
+    prev = rt.state
+    changed = always_publish or not prev or _state_changed(prev, fresh)
+    rt.state = fresh
+    if epoch_before >= min_epoch:
+        rt.state_epoch = epoch_before
+    rt.first_state.set()
+    if changed:
+        rt.hub.publish("state", fresh)
+    return True
+
+
 async def _poll_loop(rt: Runtime) -> None:
     """Rebuild ``/api/state`` on a timer and publish it when it changes."""
     while True:
@@ -845,13 +871,7 @@ async def _poll_loop(rt: Runtime) -> None:
             await asyncio.sleep(POLL_INTERVAL_S)
             continue
         if epoch_before == rt.mutation_epoch or not rt.state:
-            changed = _state_changed(rt.state, state)
-            rt.state = state
-            if epoch_before >= rt.completed_mutation_epoch:
-                rt.state_epoch = epoch_before
-            rt.first_state.set()
-            if changed:
-                rt.hub.publish("state", state)
+            _install_state(rt, state, epoch_before)
             # v1's page paints the live strip from this every poll, changed or not.
             rt.hub.publish("telemetry", _legacy.telemetry_payload(state))
         _recover_desired(rt)
@@ -2023,10 +2043,7 @@ async def _run_mutation(
     with contextlib.suppress(Exception):
         state = await build_state(rt)
         if epoch_after == rt.mutation_epoch:
-            rt.state = state
-            rt.state_epoch = epoch_after
-            rt.first_state.set()
-            rt.hub.publish("state", state)
+            _install_state(rt, state, epoch_after, always_publish=True)
 
 
 def _finish_boot_for_result(result: Any, boot: _legacy.BootTracker | None) -> None:
@@ -2572,19 +2589,25 @@ def _register_api(app: FastAPI, rt: Runtime) -> None:
 
     @app.get("/api/state")
     async def state() -> dict[str, Any]:
+        fresh_fallback: dict[str, Any] | None = None
         if not rt.state or rt.state_epoch < rt.completed_mutation_epoch:
             async with rt._state_refresh_lock:
-                if not rt.state or rt.state_epoch < rt.completed_mutation_epoch:
+                for _ in range(3):
+                    if rt.state and rt.state_epoch >= rt.completed_mutation_epoch:
+                        break
                     epoch_before = rt.mutation_epoch
                     fresh = await build_state(rt)
-                    if epoch_before >= rt.completed_mutation_epoch or not rt.state:
-                        rt.state = fresh
-                        if epoch_before >= rt.completed_mutation_epoch:
-                            rt.state_epoch = epoch_before
-                        rt.first_state.set()
-        if rt.state.get("busy") != rt.busy:
-            return {**rt.state, "busy": rt.busy}
-        return rt.state
+                    fresh_fallback = fresh
+                    if _install_state(rt, fresh, epoch_before):
+                        break
+        doc = (
+            rt.state
+            if (rt.state and rt.state_epoch >= rt.completed_mutation_epoch)
+            else (fresh_fallback or rt.state)
+        )
+        if doc and doc.get("busy") != rt.busy:
+            return {**doc, "busy": rt.busy}
+        return doc
 
     @app.get("/api/models")
     async def api_models() -> dict[str, Any]:

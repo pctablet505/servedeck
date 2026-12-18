@@ -1276,12 +1276,12 @@ def register(app: FastAPI, rt: Any) -> None:
             finally:
                 rt.busy = None
                 rt.mutation_epoch += 1
+                rt.completed_mutation_epoch = rt.mutation_epoch
         epoch_after = rt.mutation_epoch
         try:
             state = await _app.build_state(rt)
             if epoch_after == rt.mutation_epoch:
-                rt.state = state
-                rt.hub.publish("state", state)
+                _app._install_state(rt, state, epoch_after, always_publish=True)
         except Exception:  # noqa: BLE001 - adopt succeeded even if state rebuild hiccups
             log.exception("post-adopt state rebuild failed")
         holder = _app._main_holder(rt, live_after)

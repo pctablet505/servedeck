@@ -1702,16 +1702,18 @@ def test_linux_discovery_resolve_inputs_type_hints_resolve() -> None:
 def test_linux_state_reflects_live_busy_and_refreshes_stale_post_mutation_state(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`/api/state` must expose live `rt.busy` immediately after `_claim()`, and
-    refresh on demand whenever `rt.state_epoch < rt.completed_mutation_epoch` so
-    callers acting right after a mutation (including early-abort) never read
-    stale pre-mutation state while `rt.busy` clears immediately."""
+    """`/api/state` and SSE initial frames must expose live `rt.busy` immediately
+    after `_claim()`, on-demand `/api/state` refresh must broadcast `"state"` on
+    `rt.hub` without regressing `rt.state_epoch`, and both early-abort and
+    exception paths in `_run_mutation` must advance `completed_mutation_epoch`."""
     _mock_runtime_probes(monkeypatch)
     token = "T" * 48
     headers = {"Authorization": f"Bearer {token}"}
 
-    # 1. `/api/state` overlays live `rt.busy` immediately after `_claim()`
-    cfg1 = _make_settings(tmp_path / "c1", host="127.0.0.1", port=8010, token=token)
+    # 1. `/api/state` and `_event_stream` initial frame overlay live `rt.busy`
+    d1 = tmp_path / "c1"
+    d1.mkdir()
+    cfg1 = _make_settings(d1, host="127.0.0.1", port=8010, token=token)
     app1 = _app.create_app(cfg1, reconcile=False, poll=False)
     rt1 = app1.state.rt
     rt1.state = {"models": [{"key": "alpha", "live": True, "ready": True}], "busy": None}
@@ -1721,16 +1723,44 @@ def test_linux_state_reflects_live_busy_and_refreshes_stale_post_mutation_state(
         assert resp.status_code == 200
         assert resp.json()["busy"] == {"action": "stop", "key": "alpha", "label": "stop alpha"}
 
-    # 2. After a completed mutation, GET /api/state refreshes on demand even if
-    # the cached `rt.state` is still pre-stop (`live=True`) and a second mutation
-    # has already claimed `rt.busy`.
-    cfg2 = _make_settings(tmp_path / "c2", host="127.0.0.1", port=8010, token=token)
+    # Verify `_event_stream` overlays live `rt.busy` on its initial state frame
+    d1b = tmp_path / "c1b"
+    d1b.mkdir()
+    cfg1b = _make_settings(d1b, host="127.0.0.1", port=8010, token=token)
+    app1b = _app.create_app(cfg1b, reconcile=False, poll=False)
+    rt1b = app1b.state.rt
+    rt1b.state = {"models": [{"key": "alpha", "live": True, "ready": True}], "busy": None}
+    _app._claim(rt1b, "start", "alpha", "start alpha")
+
+    class _FakeReq:
+        async def is_disconnected(self) -> bool:
+            return True
+
+    async def _first_sse_frame() -> bytes:
+        gen = _app._event_stream(rt1b, _FakeReq())  # type: ignore[arg-type]
+        try:
+            return await anext(gen)
+        finally:
+            await gen.aclose()
+
+    frame = asyncio.run(_first_sse_frame()).decode("utf-8")
+    assert '"action": "start"' in frame and '"key": "alpha"' in frame
+
+    # 2. On-demand `/api/state` refresh installs fresh post-mutation state,
+    # publishes `"state"` on `rt.hub` (so `_poll_loop` never suppresses SSE),
+    # and never allows an older epoch to regress `rt.state_epoch`.
+    d2 = tmp_path / "c2"
+    d2.mkdir()
+    cfg2 = _make_settings(d2, host="127.0.0.1", port=8010, token=token)
     app2 = _app.create_app(cfg2, reconcile=False, poll=False)
     rt2 = app2.state.rt
     rt2.state = {"models": [{"key": "alpha", "live": True, "ready": True}], "busy": None}
     rt2.state_epoch = 0
     rt2.mutation_epoch = 3
     rt2.completed_mutation_epoch = 3
+    pub2: list[tuple[str, Any]] = []
+    orig_pub2 = rt2.hub.publish
+    rt2.hub.publish = lambda et, data: (pub2.append((et, data)), orig_pub2(et, data))[-1]  # type: ignore[method-assign]
     _app._claim(rt2, "start", "alpha", "start alpha")
     with TestClient(app2, base_url="http://127.0.0.1:8010") as client:
         resp2 = client.get("/api/state", headers=headers)
@@ -1739,25 +1769,50 @@ def test_linux_state_reflects_live_busy_and_refreshes_stale_post_mutation_state(
         alpha_row = next(m for m in doc2["models"] if m["key"] == "alpha")
         assert alpha_row["live"] is False
         assert doc2["busy"] == {"action": "start", "key": "alpha", "label": "start alpha"}
+    assert any(et == "state" for et, _ in pub2), "on-demand /api/state refresh must publish state to hub"
+    # Monotonicity: an older epoch cannot overwrite a newer installed state_epoch
+    assert rt2.state_epoch == 4
+    installed_older = _app._install_state(rt2, {"models": [], "busy": None}, epoch_before=3)
+    assert installed_older is False
+    assert rt2.state_epoch == 4
 
-    # 3. Early-abort path in `_run_mutation` advances `completed_mutation_epoch`
-    # and publishes a clearing `"state"` event on the hub.
-    cfg3 = _make_settings(tmp_path / "c3", host="127.0.0.1", port=8010, token=token)
+    # 3. Early-abort AND exception paths in `_run_mutation` advance
+    # `completed_mutation_epoch`, refresh routes, and publish a `"state"` frame.
+    d3 = tmp_path / "c3"
+    d3.mkdir()
+    cfg3 = _make_settings(d3, host="127.0.0.1", port=8010, token=token)
     app3 = _app.create_app(cfg3, reconcile=False, poll=False)
     rt3 = app3.state.rt
     published: list[tuple[str, Any]] = []
-    orig_pub = rt3.hub.publish
-    rt3.hub.publish = lambda et, data: (published.append((et, data)), orig_pub(et, data))[-1]  # type: ignore[method-assign]
+    orig_pub3 = rt3.hub.publish
+    rt3.hub.publish = lambda et, data: (published.append((et, data)), orig_pub3(et, data))[-1]  # type: ignore[method-assign]
 
-    async def _run_early_abort() -> None:
+    async def _run_early_abort_and_exception() -> None:
         mut_id = _app._claim(rt3, "start", "alpha", "start alpha")
         rt3.aborted_mutations.add(mut_id)
         await _app._run_mutation(
             rt3, "start alpha", lambda: None, action="start", key="alpha", mutation_id=mut_id
         )
+        assert rt3.busy is None
+        assert rt3.completed_mutation_epoch == rt3.mutation_epoch
+        assert rt3.state_epoch == rt3.completed_mutation_epoch
 
-    asyncio.run(_run_early_abort())
-    assert rt3.busy is None
-    assert rt3.completed_mutation_epoch == rt3.mutation_epoch
-    assert rt3.state_epoch == rt3.completed_mutation_epoch
-    assert any(et == "state" for et, _ in published)
+        published.clear()
+        refresh_calls: list[int] = []
+        orig_refresh = rt3.routes.refresh
+        rt3.routes.refresh = lambda: (refresh_calls.append(1), orig_refresh())[-1]  # type: ignore[method-assign]
+        mut_err = _app._claim(rt3, "start", "alpha", "start alpha")
+
+        def boom() -> None:
+            raise RuntimeError("boom")
+
+        await _app._run_mutation(
+            rt3, "start alpha", boom, action="start", key="alpha", mutation_id=mut_err
+        )
+        assert refresh_calls == [1]
+        assert rt3.busy is None
+        assert rt3.completed_mutation_epoch == rt3.mutation_epoch
+        assert rt3.state_epoch == rt3.completed_mutation_epoch
+        assert any(et == "state" for et, _ in published)
+
+    asyncio.run(_run_early_abort_and_exception())
