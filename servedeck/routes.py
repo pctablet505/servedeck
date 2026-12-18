@@ -153,6 +153,24 @@ class RegistryRoutes:
 
     # -- liveness ---------------------------------------------------------
 
+    def fetch_live(self) -> dict[str, LiveView]:
+        """Read liveness from Control into a new snapshot WITHOUT mutating
+        ``self._live``. Used by background polls so they cannot clobber a newer
+        snapshot installed by a concurrent mutation."""
+        if self.control is None:
+            return self._live
+        try:
+            live = self.control.live()
+        except Exception:  # noqa: BLE001 - discovery failing must not blank the table
+            log.exception("control.live() failed; keeping the previous snapshot")
+            return self._live
+        return self._build_snapshot(live)
+
+    def install_snapshot(self, snapshot: dict[str, LiveView]) -> dict[str, LiveView]:
+        """Atomically replace the cached liveness snapshot."""
+        self._live = snapshot
+        return snapshot
+
     def refresh(self) -> dict[str, LiveView]:
         """Re-read liveness from Control. **Blocking** — subprocesses and a
         socket probe per unit — so call it from a worker thread, never from a
@@ -162,18 +180,11 @@ class RegistryRoutes:
         than emptying it: one flaky ``systemctl`` call must not take a serving
         model off the gateway for two seconds.
         """
-        if self.control is None:
-            return self._live
-        try:
-            live = self.control.live()
-        except Exception:  # noqa: BLE001 - discovery failing must not blank the table
-            log.exception("control.live() failed; keeping the previous snapshot")
-            return self._live
-        self.set_live(live)
+        snapshot = self.fetch_live()
+        self._live = snapshot
         return self._live
 
-    def set_live(self, live: Sequence[Any]) -> dict[str, LiveView]:
-        """Install a liveness snapshot from ``control.LiveModel``-shaped rows."""
+    def _build_snapshot(self, live: Sequence[Any]) -> dict[str, LiveView]:
         snapshot: dict[str, LiveView] = {}
         for row in live:
             view = LiveView(
@@ -189,6 +200,11 @@ class RegistryRoutes:
                 adopted=bool(getattr(row, "adopted", False)),
             )
             snapshot[view.key] = view
+        return snapshot
+
+    def set_live(self, live: Sequence[Any]) -> dict[str, LiveView]:
+        """Install a liveness snapshot from ``control.LiveModel``-shaped rows."""
+        snapshot = self._build_snapshot(live)
         self._live = snapshot
         return snapshot
 
@@ -252,6 +268,7 @@ class RegistryRoutes:
             live=self.is_live(model.key),
             aliases=aliases,
             presets=tuple(model.presets),
+            is_pooling=model.is_pooling,
             policies=RoutePolicies(
                 mirror_reasoning=bool(model.reasoning and model.reasoning.mirror_content),
                 effort_overlay=overlay,

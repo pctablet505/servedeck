@@ -193,7 +193,10 @@ def kv_cache_dtype_bytes(cfg: dict[str, Any], override: str | None = None) -> in
             return max(1, int(scheme["num_bits"]) // 8)
         except (TypeError, ValueError):
             pass
-    return dtype_bytes(_text_config(cfg).get("dtype") or cfg.get("dtype"))
+    tc = _text_config(cfg)
+    return dtype_bytes(
+        tc.get("dtype") or tc.get("torch_dtype") or cfg.get("dtype") or cfg.get("torch_dtype")
+    )
 
 
 def _gdn_state_bytes(tc: dict[str, Any], ssm_bytes: int) -> float:
@@ -319,7 +322,9 @@ def geometry(
             n_linear
             * int(tc["conv_dim"])
             * int(tc.get("conv_L_cache") or 0)
-            * dtype_bytes(tc.get("dtype") or cfg.get("dtype"))
+            * dtype_bytes(
+                tc.get("dtype") or tc.get("torch_dtype") or cfg.get("dtype") or cfg.get("torch_dtype")
+            )
         )
         terms["conv_state_per_seq"] = conv_state
         f, cal, why = _FACTORS["hybrid_conv"]

@@ -215,6 +215,15 @@ def server(workspace):
         assert elapsed < 5.0, f"shutdown took {elapsed:.1f}s with an SSE stream open"
 
 
+def _unit_gone_safe() -> bool:
+    """Non-throwing wrapper around ``_units.gone`` for best-effort failure
+    teardown so a transient systemd hiccup never masks an original test failure."""
+    try:
+        return _units.gone(STUB_UNIT)
+    except _units.UnitError:
+        return False
+
+
 @pytest.fixture(autouse=True)
 def _stub_is_stopped_between_tests(server):
     """Leave the stub stopped, before AND after every test.
@@ -224,11 +233,19 @@ def _stub_is_stopped_between_tests(server):
     four of them at the wrong place.
     """
     yield
-    if _units.exists(STUB_UNIT):
+    with contextlib.suppress(Exception):
+        wait_until(lambda: state().get("busy") is None, 30)
+    if not _unit_gone_safe():
+        accepted = False
         with contextlib.suppress(Exception):
-            httpx.post(f"{BASE}/api/models/stub/stop", timeout=10.0)
-        wait_until(lambda: not _units.exists(STUB_UNIT), 60)
-    wait_until(lambda: state().get("busy") is None, 30)
+            resp = httpx.post(f"{BASE}/api/models/stub/stop", timeout=10.0)
+            accepted = resp.status_code == 202
+        if not accepted or not wait_until(_unit_gone_safe, 60):
+            with contextlib.suppress(_units.UnitError):
+                _units.stop(STUB_UNIT, timeout_s=60)
+            wait_until(_unit_gone_safe, 60)
+    with contextlib.suppress(Exception):
+        wait_until(lambda: state().get("busy") is None, 30)
 
 
 def wait_until(predicate, timeout_s: float = 60.0, interval_s: float = 0.2):
@@ -397,6 +414,41 @@ def test_the_whole_lifecycle_through_the_api(needs_unit_network, server) -> None
     assert httpx.get(f"{BASE}/v1/models", timeout=10.0).json()["data"] == []
 
 
+def _stop_stub_cleanly() -> None:
+    """Stop the stub via the HTTP API once ``busy`` clears.
+
+    When the test body succeeded (no active exception), strictly asserts 202
+    and unit disappearance so a broken ``/stop`` endpoint is never masked. When
+    the test body already failed, runs best-effort non-throwing cleanup so the
+    original assertion/journal diagnosis is never overwritten.
+    """
+    strict = sys.exc_info()[0] is None
+    if not strict:
+        with contextlib.suppress(Exception):
+            wait_until(lambda: state().get("busy") is None, 30)
+        accepted = False
+        if not _unit_gone_safe():
+            with contextlib.suppress(Exception):
+                resp = httpx.post(f"{BASE}/api/models/stub/stop", timeout=10.0)
+                accepted = resp.status_code == 202
+            if not accepted or not wait_until(_unit_gone_safe, 60):
+                with contextlib.suppress(_units.UnitError):
+                    _units.stop(STUB_UNIT, timeout_s=60)
+                wait_until(_unit_gone_safe, 60)
+        return
+    try:
+        assert wait_until(lambda: state().get("busy") is None, 30), state().get("busy")
+        resp = httpx.post(f"{BASE}/api/models/stub/stop", timeout=10.0)
+        assert resp.status_code == 202, f"unexpected stop response {resp.status_code}: {resp.text}"
+        assert wait_until(lambda: _units.gone(STUB_UNIT), 60), "sd-test-stub did not stop"
+        assert wait_until(lambda: state().get("busy") is None, 30), state().get("busy")
+    except BaseException:
+        if not _unit_gone_safe():
+            with contextlib.suppress(_units.UnitError):
+                _units.stop(STUB_UNIT, timeout_s=60)
+        raise
+
+
 def test_the_registry_is_what_launched_it(needs_unit_network, server) -> None:
     """The argv really came from ``models.toml``.
 
@@ -416,8 +468,7 @@ def test_the_registry_is_what_launched_it(needs_unit_network, server) -> None:
         assert f"as {STUB_ID}" in tail, tail
         assert f"127.0.0.1:{STUB_PORT}" in tail, tail
     finally:
-        httpx.post(f"{BASE}/api/models/stub/stop", timeout=10.0)
-        wait_until(lambda: not _units.exists(STUB_UNIT), 60)
+        _stop_stub_cleanly()
 
 
 def test_desired_state_records_the_start_and_forgets_the_stop(needs_unit_network, server) -> None:
@@ -429,8 +480,7 @@ def test_desired_state_records_the_start_and_forgets_the_stop(needs_unit_network
         assert wait_until(lambda: stub_row(state())["ready"], timeout_s=90)
         assert wait_until(lambda: "stub" in state()["desired"]["residents"], 30), state()["desired"]
     finally:
-        httpx.post(f"{BASE}/api/models/stub/stop", timeout=10.0)
-        wait_until(lambda: not _units.exists(STUB_UNIT), 60)
+        _stop_stub_cleanly()
     assert wait_until(lambda: "stub" not in state()["desired"]["residents"], 30)
 
 
@@ -450,8 +500,7 @@ def test_starting_it_twice_is_refused_without_touching_the_unit(needs_unit_netwo
         time.sleep(1.0)
         assert stub_row(state())["pid"] == pid, "the refused start restarted the model"
     finally:
-        httpx.post(f"{BASE}/api/models/stub/stop", timeout=10.0)
-        wait_until(lambda: not _units.exists(STUB_UNIT), 60)
+        _stop_stub_cleanly()
 
 
 def test_the_journal_route_reads_the_real_journal(needs_unit_network, server) -> None:
@@ -467,8 +516,7 @@ def test_the_journal_route_reads_the_real_journal(needs_unit_network, server) ->
         assert any("stub listening" in line for line in payload["lines"]), payload["lines"][:10]
         assert any("Loading weights took" in line for line in payload["lines"])
     finally:
-        httpx.post(f"{BASE}/api/models/stub/stop", timeout=10.0)
-        wait_until(lambda: not _units.exists(STUB_UNIT), 60)
+        _stop_stub_cleanly()
 
 
 def test_a_request_for_a_stopped_model_is_503_not_a_connection_refused(server) -> None:

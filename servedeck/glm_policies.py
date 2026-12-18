@@ -86,6 +86,7 @@ finds no work returns the *same object* it was given.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -619,6 +620,10 @@ class CaptureRing:
         try:
             # 0700: these files hold whatever the user typed at their editor.
             self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if kind == "req":
+                stale_resp = self.directory / f"resp-{turn}.json"
+                with contextlib.suppress(OSError):
+                    stale_resp.unlink()
             path = self.directory / f"{kind}-{turn}.json"
             path.write_text(json.dumps(payload, indent=1, default=str))
             path.chmod(0o600)
@@ -909,7 +914,14 @@ class GlmHook:
         lead = b""
         if payload.startswith(b" "):
             lead, payload = b" ", payload[1:]
-        if payload == b"[DONE]" or not payload:
+        if payload == b"[DONE]":
+            if self._carry:
+                pre = bytearray()
+                for cidx in sorted({k[0] for k in self._carry}, key=repr):
+                    pre += self._flush_frame(cidx)
+                return bytes(pre) + line
+            return line
+        if not payload:
             return line
         try:
             data = json.loads(payload)
@@ -941,6 +953,9 @@ class GlmHook:
                 # this is the choice's last chunk so it holds nothing back.
                 if self._sanitize and self._sanitize_delta(delta, cidx, final=final):
                     changed = True
+            elif isinstance(choice.get("text"), str) and choice["text"]:
+                # /v1/completions streams choices[].text without a chat delta.
+                self._saw_answer = True
             if final:
                 # Any carry left on a tool call this chunk did NOT touch is
                 # complete text with nothing following it: emit it as its own

@@ -247,6 +247,8 @@ def default_runner(timeout_s: float = DEFAULT_TIMEOUT_S) -> Runner:
             raise UnitError(f"{argv[0]}: not found on PATH") from exc
         except subprocess.TimeoutExpired as exc:
             raise UnitError(f"{' '.join(argv)}: timed out after {timeout_s}s") from exc
+        except OSError as exc:
+            raise UnitError(f"{argv[0]}: {exc}") from exc
 
     return _run
 
@@ -845,14 +847,23 @@ class JournalStream:
 
     def close(self) -> None:
         proc = self._proc
-        if proc is None or proc.poll() is not None:
+        if proc is None:
             return
-        proc.terminate()
         try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+        finally:
+            stdout = getattr(proc, "stdout", None)
+            if stdout is not None:
+                try:
+                    stdout.close()
+                except OSError:
+                    pass
 
     def __enter__(self) -> "JournalStream":
         return self

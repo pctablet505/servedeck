@@ -95,6 +95,32 @@ def _default_get(url: str, timeout: float) -> httpx.Response:
     return httpx.get(url, headers=headers, timeout=timeout)
 
 
+def _default_get_unauth(url: str, timeout: float) -> httpx.Response:
+    return httpx.get(url, timeout=timeout)
+
+
+def _is_own_gateway_url(url: str) -> bool:
+    """True only when ``url`` targets servedeck's own loopback gateway port,
+    so ``doctor`` never leaks the Bearer token to vLLM ports or unrelated local
+    services."""
+    from urllib.parse import urlsplit
+
+    if not is_local_ref(url):
+        return False
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return False
+    if port is None:
+        port = 443 if parts.scheme.lower() == "https" else 80
+    try:
+        own_port = _settings.get().listen_port
+    except _settings.SettingsError:
+        return False
+    return port == own_port
+
+
 def _fetch_model_ids(url: str, timeout: float, http_get: HttpGet | None) -> list[str]:
     """GET ``url``, return the ``id`` of every entry in the standard
     ``{"data": [...]}`` /v1/models envelope. Raises :class:`Unreachable` on a
@@ -225,8 +251,9 @@ _PARSERS: dict[str, Callable[[str], tuple[list[tuple[str, str]], str | None]]] =
 }
 
 #: Hosts that are this box. A client reference to anything else is somebody
-#: else's service and none of servedeck's business.
-_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]", "0.0.0.0"})
+#: else's service and none of servedeck's business. (0.0.0.0 is an unspecified
+#: bind wildcard, never a loopback target.)
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
 
 
 def is_local_ref(url: str) -> bool:
@@ -313,8 +340,13 @@ def check_client_config(
         ]
     for model_id, models_url in refs:
         name = f"{kind}: {model_id}"
+        effective_get = (
+            http_get
+            if http_get is not None
+            else (_default_get if _is_own_gateway_url(models_url) else _default_get_unauth)
+        )
         try:
-            ids = _fetch_model_ids(models_url, timeout, http_get)
+            ids = _fetch_model_ids(models_url, timeout, effective_get)
         except Unreachable as e:
             results.append(CheckResult(name, False, f"unreachable at {models_url}: {e}"))
             continue
@@ -345,8 +377,11 @@ def check_client_config(
 def check_port(model: _models.Model, *, timeout: float = 2.0, http_get: HttpGet | None = None) -> CheckResult:
     name = f"port {model.port} ({model.key})"
     url = f"http://127.0.0.1:{model.port}/v1/models"
+    # Model ports (:8001..:8029) are vLLM backends, never servedeck's gateway:
+    # never attach servedeck's Bearer token when probing them.
+    effective_get = http_get if http_get is not None else _default_get_unauth
     try:
-        ids = _fetch_model_ids(url, timeout, http_get)
+        ids = _fetch_model_ids(url, timeout, effective_get)
     except Unreachable:
         return CheckResult(name, True, "not listening")
     except ValueError as e:
@@ -365,35 +400,76 @@ def check_port(model: _models.Model, *, timeout: float = 2.0, http_get: HttpGet 
 # --------------------------------------------------------------------------- #
 
 
-def check_model_units(
-    registry: _models.Registry, *, run: _units.Runner | None = None
-) -> list[CheckResult]:
-    """Which registry models have a live ``model-<key>`` unit right now, via
-    ``systemctl --user list-units 'model-*'`` (:func:`servedeck.units.list_units`)
-    — never a directory listing: transient units are not files.
-
-    Not having a unit is NOT a failure — a `main`-slot model that lost the
-    exclusive slot, or a `resident` nobody has started yet, both correctly
-    report "not running". The one real failure this surfaces: a live
-    ``model-*`` unit whose key this ``models.toml`` does not know at all (a
-    stray — started by a since-removed registry entry, or a typo'd key).
-    """
+def _effective_unit_prefix(unit_prefix: str | None = None) -> str:
+    if unit_prefix:
+        return unit_prefix
     try:
-        live = set(_units.list_model_units(run=run, active_only=True))
+        return _settings.get().unit_prefix
+    except _settings.SettingsError:
+        return _control.UNIT_PREFIX
+
+
+def check_model_units(
+    registry: _models.Registry,
+    *,
+    run: _units.Runner | None = None,
+    unit_prefix: str | None = None,
+) -> list[CheckResult]:
+    """Which registry models have a live ``<prefix><key>`` unit right now, via
+    ``systemctl --user list-units`` — never a directory listing: transient units
+    are not files. Also surfaces failed units and stray units."""
+    prefix = _effective_unit_prefix(unit_prefix)
+    argv = [
+        "systemctl",
+        "--user",
+        "list-units",
+        "--type=service",
+        "--all",
+        "--no-legend",
+        "--no-pager",
+        "--plain",
+        f"{prefix}*",
+    ]
+    runner = run or _units.default_runner()
+    try:
+        proc = runner(argv)
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "").strip()
+            if err or proc.returncode != 1:
+                raise _units.UnitError(err or f"exit {proc.returncode}")
     except _units.UnitError as e:
-        return [CheckResult("model units", False, f"could not list model-* units: {e}")]
+        return [CheckResult("model units", False, f"could not list {prefix}* units: {e}")]
+
+    active_units: set[str] = set()
+    failed_units: set[str] = set()
+    for raw_line in (proc.stdout or "").splitlines():
+        parts = raw_line.split()
+        if not parts:
+            continue
+        if parts[0] in ("●", "*") and len(parts) > 1:
+            parts = parts[1:]
+        unit_name = parts[0].lstrip("●*").removesuffix(".service")
+        if not unit_name.startswith(prefix):
+            continue
+        active_state = parts[2] if len(parts) >= 3 else "active"
+        if active_state == "failed":
+            failed_units.add(unit_name)
+        elif active_state != "inactive":
+            active_units.add(unit_name)
 
     results: list[CheckResult] = []
     for key in registry.models:
-        unit = f"model-{key}"
-        if unit in live:
-            results.append(CheckResult(f"unit (model-{key})", True, "running"))
+        unit = f"{prefix}{key}"
+        if unit in failed_units:
+            results.append(CheckResult(f"unit ({unit})", False, f"{unit} is in failed state"))
+        elif unit in active_units:
+            results.append(CheckResult(f"unit ({unit})", True, "running"))
         else:
-            results.append(CheckResult(f"unit (model-{key})", True, "not running"))
+            results.append(CheckResult(f"unit ({unit})", True, "not running"))
 
-    known_units = {f"model-{key}" for key in registry.models}
-    for stray in sorted(live - known_units):
-        stray_key = stray[len("model-") :]
+    known_units = {f"{prefix}{key}" for key in registry.models}
+    for stray in sorted((active_units | failed_units) - known_units):
+        stray_key = stray[len(prefix) :]
         results.append(
             CheckResult(
                 f"unit ({stray})",
@@ -572,6 +648,8 @@ def check_desired_is_live(
     registry: _models.Registry,
     desired_path: Path,
     run: _units.Runner | None = None,
+    *,
+    unit_prefix: str | None = None,
 ) -> list[CheckResult]:
     """Does what the box is configured to serve match what is running?
 
@@ -587,10 +665,11 @@ def check_desired_is_live(
     wanted = [k for k in [*want.residents, *([want.main] if want.main else [])]]
     if not wanted:
         return [CheckResult("desired state", True, "nothing is configured to run")]
+    prefix = _effective_unit_prefix(unit_prefix)
     try:
         units_present = {
-            u.removeprefix(_control.UNIT_PREFIX).removesuffix(".service")
-            for u in _units.list_units(f"{_control.UNIT_PREFIX}*", run=run, active_only=True)
+            u.removeprefix(prefix).removesuffix(".service")
+            for u in _units.list_units(f"{prefix}*", run=run, active_only=True)
         }
     except _units.UnitError as exc:
         return [CheckResult("desired state", False, f"could not list model units: {exc}")]
@@ -606,7 +685,7 @@ def check_desired_is_live(
                 CheckResult(
                     name,
                     False,
-                    f"{key} is wanted but no {_control.UNIT_PREFIX}{key} unit exists — its "
+                    f"{key} is wanted but no {prefix}{key} unit exists — its "
                     f"engine died and systemd collected the unit, or it never started. "
                     f"`servedeck start {key}` and read the journal",
                 )
@@ -700,6 +779,8 @@ def run_doctor(
 
     known_names: set[str] = set(_routes.MAIN_ALIASES)
     for m in registry.models.values():
+        if m.is_pooling:
+            continue
         known_names.add(m.key)
         known_names.add(m.id)
         known_names.update(m.aliases)
@@ -721,9 +802,16 @@ def run_doctor(
     # `run_doctor`'s result depend on the machine the suite happens to run on.
     results.append(check_training_marker(marker_paths))
     results.extend(check_ptrace_scope(registry, ptrace_scope))
-    effective_desired = desired_path or _settings.get().desired_path
-    state_dir = desired_path.parent if desired_path is not None else _settings.get().state_dir
-    results.extend(check_desired_is_live(registry, effective_desired, run=unit_run))
+    try:
+        cfg = _settings.get()
+        effective_desired = desired_path or cfg.desired_path
+        state_dir = desired_path.parent if desired_path is not None else cfg.state_dir
+    except _settings.SettingsError as exc:
+        results.append(CheckResult("settings", False, str(exc)))
+        effective_desired = desired_path
+        state_dir = desired_path.parent if desired_path is not None else None
+    if effective_desired is not None:
+        results.extend(check_desired_is_live(registry, effective_desired, run=unit_run))
     results.extend(check_weights_present(registry, hub_dir))
     results.append(check_offload_buffers(shm_dir))
     actual_power = _gpu.power_limit_w() if isinstance(power_limit_w, _Unset) else power_limit_w

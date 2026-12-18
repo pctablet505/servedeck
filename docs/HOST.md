@@ -35,9 +35,9 @@ launcher exports `CUDA_HOME` into its own venv's `nvidia/cu13` and why
 without one.
 
 **Driver upgrades are a hazard, and they are unattended.** `APT::Periodic::Unattended-Upgrade
-"1"` is set and no NVIDIA package is held (`apt-mark showhold` is empty), while three serving
+"1"` is set and no NVIDIA package is held (`apt-mark showhold` is empty), while four serving
 venvs are built against this driver's stack, all on torch 2.13.0+cu130: `.venv-llm-029` (vLLM
-0.29.0, stock wheel), `.venv-next` and `.venv-glm53` (editable forks). A driver bump replaces the
+0.29.0, stock wheel), `.venv-llm-032` (vLLM 0.32.0, `stock032`), `.venv-next` and `.venv-glm53` (editable forks). A driver bump replaces the
 kernel module under running engines and can move the ABI away from the cu13 wheels those forks
 were compiled against; recovering means a rebuild, not a restart. Check the driver after an
 upgrade window before blaming servedeck for a model that stops booting.

@@ -671,6 +671,15 @@ def _estimate_kv_rate(
     return round(statistics.median(rates), 4), "estimated", None
 
 
+def _norm_dtype(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    low = value.strip().lower()
+    if not low or low == "auto":
+        return None
+    return low
+
+
 def resolve_inputs(
     repo_id: str,
     util: float,
@@ -680,25 +689,30 @@ def resolve_inputs(
     hub_dir: Path | str | None = None,
     kv_cache_dtype: str | None = None,
     mamba_ssm_dtype: str | None = None,
+    model_key: str | None = None,
+    discovered: list[ModelEntry] | None = None,
 ) -> ResolvedInputs:
     """Three-tier lookup (SPEC §4):
 
       1. exact (repo_id, backend, max_model_len==ctx)   -> trust="measured"
       2. same repo_id, any ctx                           -> trust="measured_other_ctx"
       3. estimate: weights = safetensors_gib*1.01 (refused for qwen4_exp);
-         kv rate = median of measured observations sharing architectures[0]
+         kv rate = per-architecture kvcalc or median of measured observations
+         sharing architectures[0]
 
-    ``observations`` and ``hub_dir`` are injectable for tests; production
-    callers pass neither and get the real measurements store / hub cache.
+    ``observations``, ``hub_dir``, and ``discovered`` are injectable for tests
+    and batch callers; production callers may pass ``discovered`` to avoid
+    re-walking the HF hub cache per model.
     """
     all_observations = load_observations() if observations is None else observations
-    registry_entries = discover_models(hub_dir)
+    registry_entries = discovered if discovered is not None else discover_models(hub_dir)
     registry_entry = next((e for e in registry_entries if e.repo_id == repo_id), None)
 
     backend = registry_entry.backend if registry_entry else None
     model_max_ctx = registry_entry.max_position_embeddings if registry_entry else None
     model_type = registry_entry.model_type if registry_entry else None
     architectures0 = registry_entry.architectures0 if registry_entry else None
+    safetensors_gib = getattr(registry_entry, "safetensors_gib", None) if registry_entry else None
 
     repo_obs = [o for o in all_observations if o.get("repo_id") == repo_id]
     if backend is None and repo_obs:
@@ -709,8 +723,28 @@ def resolve_inputs(
         by_backend = [o for o in repo_obs if o.get("backend") == backend]
         repo_obs = by_backend or repo_obs
 
+    # Separate variant-matching observations for KV rate / overhead (e.g.
+    # flashnext vs flashnext-batch with different kv_cache_dtype or
+    # mamba_ssm_dtype), while keeping all repo_obs available for weights_gib.
+    req_kv_dt = _norm_dtype(kv_cache_dtype)
+    req_ssm_dt = _norm_dtype(mamba_ssm_dtype)
+
+    def _variant_matches(obs: dict[str, Any]) -> bool:
+        inp = obs.get("inputs") or {}
+        if model_key is not None and obs.get("model_key") not in (None, model_key):
+            return False
+        obs_kv_dt = _norm_dtype(inp.get("kv_cache_dtype"))
+        if req_kv_dt != obs_kv_dt and (req_kv_dt is not None or obs_kv_dt is not None):
+            return False
+        obs_ssm_dt = _norm_dtype(inp.get("mamba_ssm_dtype"))
+        if req_ssm_dt is not None and obs_ssm_dt is not None and req_ssm_dt != obs_ssm_dt:
+            return False
+        return True
+
+    variant_obs = [o for o in repo_obs if _variant_matches(o)]
+
     other_ctx_kv_rates: dict[int, float] = {}
-    for obs in repo_obs:
+    for obs in variant_obs:
         obs_ctx = (obs.get("inputs") or {}).get("max_model_len")
         rate = _kv_rate_of(obs)
         if obs_ctx is not None and rate is not None:
@@ -722,6 +756,14 @@ def resolve_inputs(
             if val is not None:
                 return float(val)
         return None
+
+    def _resolve_weights(primary: list[dict[str, Any]]) -> tuple[float | None, WeightsSource, str | None]:
+        w = _latest_measured(primary, "weights_gib")
+        if w is None:
+            w = _latest_measured(repo_obs, "weights_gib")
+        if w is not None:
+            return w, "measured", None
+        return _estimate_weights_gib(safetensors_gib, model_type)
 
     def _fallback_kv(
         primary: list[dict[str, Any]], secondary: list[dict[str, Any]]
@@ -747,61 +789,75 @@ def resolve_inputs(
         )
         return est_rate, est_src, None
 
-    # Tier 1: exact ctx match.
-    exact = [o for o in repo_obs if (o.get("inputs") or {}).get("max_model_len") == ctx]
+    # Tier 1: exact ctx match on variant-compatible observations.
+    exact = [o for o in variant_obs if (o.get("inputs") or {}).get("max_model_len") == ctx]
     if exact:
-        weights_gib = _latest_measured(exact, "weights_gib")
-        if weights_gib is None:
-            weights_gib = _latest_measured(repo_obs, "weights_gib")
+        weights_gib, weights_source, w_reason = _resolve_weights(exact)
         overhead_gib = _latest_measured(exact, "overhead_gib")
         if overhead_gib is None:
-            overhead_gib = _latest_measured(repo_obs, "overhead_gib")
-        kv_rate, kv_src, matched = _fallback_kv(exact, repo_obs)
+            overhead_gib = _latest_measured(variant_obs, "overhead_gib")
+        kv_rate, kv_src, matched = _fallback_kv(exact, variant_obs)
+        if weights_source == "unknown":
+            tier1_trust: Trust = "unknown"
+        elif weights_source == "measured" and kv_src == "measured":
+            tier1_trust = "measured"
+        elif weights_source == "measured" and kv_src == "measured_other_ctx":
+            tier1_trust = "measured_other_ctx"
+        else:
+            tier1_trust = "estimated"
         return ResolvedInputs(
             repo_id=repo_id,
             backend=backend,
             requested_util=util,
             requested_ctx=ctx,
             weights_gib=weights_gib,
-            weights_source="measured" if weights_gib is not None else "unknown",
+            weights_source=weights_source,
             kv_kib_per_token=kv_rate,
             kv_source=kv_src,
-            trust="measured",
+            trust=tier1_trust,
             overhead_gib=overhead_gib,
             model_max_ctx=model_max_ctx,
             model_type=model_type,
             architectures0=architectures0,
             matched_ctx=matched if matched is not None else ctx,
             other_ctx_kv_rates=other_ctx_kv_rates,
+            reason=w_reason,
         )
 
-    # Tier 2: same repo_id, any ctx.
-    if repo_obs:
-        obs = repo_obs[-1]
-        weights_gib = _latest_measured(repo_obs, "weights_gib")
-        overhead_gib = _latest_measured(repo_obs, "overhead_gib")
-        kv_rate, kv_src, matched = _fallback_kv([], repo_obs)
-        fallback_ctx = (obs.get("inputs") or {}).get("max_model_len")
+    # Tier 2: same repo_id, any ctx (or dtype-mismatched variant reusing weights).
+    if variant_obs or repo_obs:
+        pool = variant_obs or repo_obs
+        obs = pool[-1]
+        weights_gib, weights_source, w_reason = _resolve_weights(variant_obs)
+        overhead_gib = _latest_measured(variant_obs, "overhead_gib") if variant_obs else _latest_measured(repo_obs, "overhead_gib")
+        kv_rate, kv_src, matched = _fallback_kv([], variant_obs)
+        fallback_ctx = (obs.get("inputs") or {}).get("max_model_len") if variant_obs else None
+        if weights_source == "unknown":
+            tier2_trust: Trust = "unknown"
+        elif weights_source == "estimated" or kv_src == "estimated":
+            tier2_trust = "estimated"
+        else:
+            tier2_trust = "measured_other_ctx"
         return ResolvedInputs(
             repo_id=repo_id,
             backend=backend,
             requested_util=util,
             requested_ctx=ctx,
             weights_gib=weights_gib,
-            weights_source="measured" if weights_gib is not None else "unknown",
+            weights_source=weights_source,
             kv_kib_per_token=kv_rate,
             kv_source=kv_src,
-            trust="measured_other_ctx",
+            trust=tier2_trust,
             overhead_gib=overhead_gib,
             model_max_ctx=model_max_ctx,
             model_type=model_type,
             architectures0=architectures0,
             matched_ctx=matched if matched is not None else (int(fallback_ctx) if fallback_ctx is not None else None),
             other_ctx_kv_rates=other_ctx_kv_rates,
+            reason=w_reason,
         )
 
     # Tier 3: estimate.
-    safetensors_gib = registry_entry.safetensors_gib if registry_entry else None
     weights_gib, weights_source, w_reason = _estimate_weights_gib(safetensors_gib, model_type)
     raw_cfg = load_model_config(repo_id, hub_dir)
     kv_rate, kv_source, kv_reason = _estimate_kv_rate(

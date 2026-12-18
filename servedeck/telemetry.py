@@ -66,6 +66,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import logging
 import os
 import re
 import subprocess
@@ -148,6 +149,7 @@ _NOT_SUPPORTED_MARKERS = {"[not supported]", "n/a", "[n/a]", ""}
 _DAY_FILE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\.jsonl$")
 
 _WRITE_LOCK = threading.Lock()
+_log = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -184,6 +186,10 @@ def default_runner(timeout_s: float = _NVIDIA_SMI_TIMEOUT_S) -> Runner:
         except subprocess.TimeoutExpired:
             return subprocess.CompletedProcess(
                 list(argv), 1, "", f"{' '.join(argv)}: timed out after {timeout_s}s"
+            )
+        except OSError as exc:
+            return subprocess.CompletedProcess(
+                list(argv), 1, "", f"{argv[0]}: {exc}"
             )
 
     return _run
@@ -544,13 +550,17 @@ class Sampler:
         return record
 
     async def run_forever(self) -> None:
-        """The asyncio task body. Runs until cancelled; a single bad sample
-        never breaks the loop because ``sample_once`` (via ``take_sample``)
-        never raises."""
+        """The asyncio task body. Runs until cancelled; unexpected tick errors
+        are logged rather than killing the background sampler permanently."""
         import asyncio
 
         while True:
-            await asyncio.to_thread(self.sample_once)
+            try:
+                await asyncio.to_thread(self.sample_once)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - never let one tick kill the sampler
+                _log.exception("GPU telemetry sample_once failed")
             await asyncio.sleep(self.interval_s)
 
     def start(self) -> "Any":
@@ -664,8 +674,10 @@ def samples_since(since: str, *, state_dir: Path | None = None, tail: int | None
                 rec_dt = datetime.fromisoformat(ts)
             except ValueError:
                 continue
+            if rec_dt.tzinfo is None:
+                rec_dt = rec_dt.replace(tzinfo=timezone.utc)
             if rec_dt >= cutoff:
                 out.append(rec)
-    if tail is not None and tail > 0:
-        out = out[-tail:]
+    if tail is not None:
+        out = out[-tail:] if tail > 0 else []
     return out

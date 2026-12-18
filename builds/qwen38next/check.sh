@@ -45,15 +45,15 @@ pass() { printf 'PASS  %s\n' "$1"; }
 fail() { printf 'FAIL  %s\n' "$1"; FAIL=1; }
 
 manifest_get() {
-    python3 -c "
-import tomllib
-with open('$MANIFEST', 'rb') as f:
+    python3 -c '
+import sys, tomllib
+with open(sys.argv[1], "rb") as f:
     d = tomllib.load(f)
 v = d
-for p in '$1'.split('.'):
+for p in sys.argv[2].split("."):
     v = v[p]
 print(v)
-"
+' "$MANIFEST" "$1"
 }
 
 VENV_PATH="$(manifest_get venv.path)"
@@ -77,7 +77,8 @@ fi
 pass "tree is a git checkout at $TREE"
 
 # --- venv / package versions --------------------------------------------------
-ACTUAL_JSON="$("$PY" - <<'EOF'
+probe_venv() {
+"$PY" - <<'EOF'
 import json, importlib.metadata as m, sys
 
 out = {"python": "%d.%d.%d" % sys.version_info[:3]}
@@ -88,10 +89,9 @@ for dist in ("transformers", "flashinfer-python", "triton", "numpy", "vllm"):
     except m.PackageNotFoundError:
         out[key] = None
 
-# torch's dist-info METADATA "Version:" field omits the +cuXXX local suffix
-# (it says plain "2.13.0"); torch.__version__ at import time is the one that
-# actually distinguishes a cu130 build from a CPU-only one, which is the
-# whole point of recording it -- see MANIFEST.toml [packages].torch.
+# torch dist-info METADATA Version omits the +cuXXX local suffix
+# (it says plain "2.13.0"); torch.__version__ at import time is what
+# distinguishes a cu130 build from a CPU-only one -- see MANIFEST.toml [packages].torch.
 try:
     import torch
     out["torch"] = torch.__version__
@@ -111,7 +111,8 @@ except m.PackageNotFoundError:
 
 print(json.dumps(out))
 EOF
-)"
+}
+ACTUAL_JSON="$(probe_venv)"
 
 if [ -z "$ACTUAL_JSON" ]; then
     fail "venv python ran and reported versions"
@@ -121,12 +122,12 @@ fi
 pass "venv python ran and reported versions"
 
 actual_get() {
-    python3 -c "
-import json
-d = json.loads('''$ACTUAL_JSON''')
-v = d.get('$1')
-print('' if v is None else v)
-"
+    printf '%s' "$ACTUAL_JSON" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+v = d.get(sys.argv[1])
+print("" if v is None else v)
+' "$1"
 }
 
 check_eq() {
@@ -174,9 +175,10 @@ UNTRACKED_FILES="$(git -C "$TREE" status --porcelain=v1 \
     | grep -vE '\.(bak[0-9]*|reviewed)$' || true)"
 
 UNTRACKED_ACTUAL_PATCH=""
-for f in $UNTRACKED_FILES; do
+while IFS= read -r f; do
+    [ -z "$f" ] && continue
     UNTRACKED_ACTUAL_PATCH+="$(git -C "$TREE" diff --no-index -- /dev/null "$f")"$'\n'
-done
+done <<< "$UNTRACKED_FILES"
 UNTRACKED_ACTUAL_HASH="$(printf '%s' "$UNTRACKED_ACTUAL_PATCH" | sha256sum | cut -d' ' -f1)"
 UNTRACKED_MANIFEST_HASH="$(sha256sum "$PATCH_DIR/working-tree-untracked.patch" | cut -d' ' -f1)"
 if [ "$UNTRACKED_ACTUAL_HASH" = "$UNTRACKED_MANIFEST_HASH" ]; then

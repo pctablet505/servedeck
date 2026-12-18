@@ -35,11 +35,11 @@ pass() { printf 'PASS  %s\n' "$1"; }
 fail() { printf 'FAIL  %s\n' "$1"; FAIL=1; }
 
 # --- resolve venv path from the manifest -------------------------------------
-VENV_PATH="$(python3 -c "
-import tomllib
-with open('$MANIFEST', 'rb') as f:
-    print(tomllib.load(f)['venv']['path'])
-")"
+VENV_PATH="$(python3 -c '
+import sys, tomllib
+with open(sys.argv[1], "rb") as f:
+    print(tomllib.load(f)["venv"]["path"])
+' "$MANIFEST")"
 VENV="${VENV_PATH/#\~/$HOME}"
 PY="$VENV/bin/python"
 
@@ -51,7 +51,8 @@ fi
 pass "venv python exists at $PY"
 
 # --- run one python process to gather everything comparable in one place ----
-ACTUAL_JSON="$("$PY" - <<'EOF'
+probe_venv() {
+"$PY" - <<'EOF'
 import json, importlib.metadata as m, sys
 
 out = {"python": "%d.%d.%d" % sys.version_info[:3]}
@@ -62,10 +63,9 @@ for dist in ("transformers", "flashinfer-python", "triton", "numpy", "vllm"):
     except m.PackageNotFoundError:
         out[key] = None
 
-# torch's dist-info METADATA "Version:" field omits the +cuXXX local suffix
-# (it says plain "2.13.0"); torch.__version__ at import time is the one that
-# actually distinguishes a cu130 build from a CPU-only one, which is the
-# whole point of recording it -- see MANIFEST.toml [packages].torch.
+# torch dist-info METADATA Version omits the +cuXXX local suffix
+# (it says plain "2.13.0"); torch.__version__ at import time is what
+# distinguishes a cu130 build from a CPU-only one -- see MANIFEST.toml [packages].torch.
 try:
     import torch
     out["torch"] = torch.__version__
@@ -85,7 +85,8 @@ except m.PackageNotFoundError:
 
 print(json.dumps(out))
 EOF
-)"
+}
+ACTUAL_JSON="$(probe_venv)"
 
 if [ -z "$ACTUAL_JSON" ]; then
     fail "venv python ran and reported versions"
@@ -95,25 +96,24 @@ fi
 pass "venv python ran and reported versions"
 
 read_manifest() {
-    python3 -c "
-import tomllib
-with open('$MANIFEST', 'rb') as f:
+    python3 -c '
+import sys, tomllib
+with open(sys.argv[1], "rb") as f:
     d = tomllib.load(f)
-path = '$1'.split('.')
 v = d
-for p in path:
+for p in sys.argv[2].split("."):
     v = v[p]
 print(v)
-"
+' "$MANIFEST" "$1"
 }
 
 read_actual() {
-    python3 -c "
-import json
-d = json.loads('''$ACTUAL_JSON''')
-v = d.get('$1')
-print('' if v is None else v)
-"
+    printf '%s' "$ACTUAL_JSON" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+v = d.get(sys.argv[1])
+print("" if v is None else v)
+' "$1"
 }
 
 check_eq() {

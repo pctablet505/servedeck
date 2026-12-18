@@ -43,26 +43,36 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import hmac
+import html
+import inspect
+import ipaddress
 import json
 import logging
+import math
 import os
 import secrets
+import socket
 import sys
+import threading
 import time
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import (
     FileResponse,
+    HTMLResponse,
     JSONResponse,
     PlainTextResponse,
+    RedirectResponse,
+    Response,
     StreamingResponse,
 )
 
@@ -155,6 +165,7 @@ class Hub:
     def __init__(self) -> None:
         self._subs: set[_Subscriber] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._lock = threading.Lock()
         self.closed = False
         #: Every notice published this session, newest last, capped. The page's
         #: Events panel renders the last 50 of these on load, so a page opened
@@ -176,12 +187,17 @@ class Hub:
     def subscriber_count(self) -> int:
         return len(self._subs)
 
+    def recent_notices(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            return list(self.notices[-limit:])
+
     def publish(self, event_type: str, data: Any) -> None:
         """Fan ``data`` out to every subscriber. Safe from any thread."""
         event = {"type": event_type, "data": data, "ts": time.time()}
         if event_type == "notice":
-            self.notices.append(event)
-            del self.notices[:-200]
+            with self._lock:
+                self.notices.append(event)
+                del self.notices[:-200]
         loop = self._loop
         if loop is None:
             self._fanout(event)
@@ -210,6 +226,128 @@ class Hub:
         """
         self.closed = True
         self._fanout(None)
+
+
+# ==========================================================================
+# Browser dashboard sessions (for Bearer-protected deployments)
+# ==========================================================================
+
+_SESSION_ABS_TTL_S = 8 * 3600.0
+_SESSION_IDLE_TTL_S = 2 * 3600.0
+_SESSION_MAX = 64
+_LOGIN_WINDOW_S = 60.0
+_LOGIN_MAX_FAILURES = 10
+_LOGIN_MAX_BODY_BYTES = 8192
+_SESSION_COOKIE_HTTP = "servedeck_session"
+_SESSION_COOKIE_HTTPS = "__Host-servedeck_session"
+_LOGIN_CSRF_COOKIE = "servedeck_login_csrf"
+
+
+@dataclass
+class _BrowserSession:
+    csrf_token: str
+    created_at: float
+    last_seen: float
+
+
+class _SessionStore:
+    """In-memory bounded browser session store with absolute/idle TTL and
+    per-client failed-login rate limiting. Never persists tokens to disk."""
+
+    def __init__(
+        self,
+        *,
+        abs_ttl_s: float = _SESSION_ABS_TTL_S,
+        idle_ttl_s: float = _SESSION_IDLE_TTL_S,
+        max_sessions: int = _SESSION_MAX,
+    ) -> None:
+        self._abs_ttl_s = abs_ttl_s
+        self._idle_ttl_s = idle_ttl_s
+        self._max_sessions = max_sessions
+        self._sessions: dict[str, _BrowserSession] = {}
+        self._failures: dict[str, list[float]] = {}
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _digest(raw_sid: str) -> str:
+        return hashlib.sha256(raw_sid.encode("utf-8")).hexdigest()
+
+    def _prune_locked(self, now: float) -> None:
+        expired = [
+            key
+            for key, sess in self._sessions.items()
+            if (now - sess.created_at) >= self._abs_ttl_s
+            or (now - sess.last_seen) >= self._idle_ttl_s
+        ]
+        for key in expired:
+            self._sessions.pop(key, None)
+
+    def create(self) -> tuple[str, _BrowserSession]:
+        now = time.monotonic()
+        raw_sid = secrets.token_urlsafe(32)
+        sess = _BrowserSession(
+            csrf_token=secrets.token_urlsafe(32),
+            created_at=now,
+            last_seen=now,
+        )
+        with self._lock:
+            self._prune_locked(now)
+            while len(self._sessions) >= self._max_sessions:
+                oldest_key = min(self._sessions, key=lambda k: self._sessions[k].last_seen)
+                self._sessions.pop(oldest_key, None)
+            self._sessions[self._digest(raw_sid)] = sess
+        return raw_sid, sess
+
+    def get(self, raw_sid: str | None) -> _BrowserSession | None:
+        if not raw_sid or len(raw_sid) > 256:
+            return None
+        now = time.monotonic()
+        digest = self._digest(raw_sid)
+        with self._lock:
+            self._prune_locked(now)
+            sess = self._sessions.get(digest)
+            if sess is None:
+                return None
+            sess.last_seen = now
+            return sess
+
+    def revoke(self, raw_sid: str | None) -> None:
+        if not raw_sid:
+            return
+        with self._lock:
+            self._sessions.pop(self._digest(raw_sid), None)
+
+    def is_rate_limited(self, client_key: str) -> bool:
+        now = time.monotonic()
+        cutoff = now - _LOGIN_WINDOW_S
+        with self._lock:
+            bucket = [ts for ts in self._failures.get(client_key, ()) if ts > cutoff]
+            if bucket:
+                self._failures[client_key] = bucket
+            else:
+                self._failures.pop(client_key, None)
+            return len(bucket) >= _LOGIN_MAX_FAILURES
+
+    def record_failure(self, client_key: str) -> None:
+        now = time.monotonic()
+        cutoff = now - _LOGIN_WINDOW_S
+        with self._lock:
+            if len(self._failures) >= 1024:
+                for k in list(self._failures):
+                    kept = [ts for ts in self._failures[k] if ts > cutoff]
+                    if kept:
+                        self._failures[k] = kept
+                    else:
+                        self._failures.pop(k, None)
+                if len(self._failures) >= 1024:
+                    self._failures.clear()
+            bucket = [ts for ts in self._failures.get(client_key, ()) if ts > cutoff]
+            bucket.append(now)
+            self._failures[client_key] = bucket
+
+    def clear_failures(self, client_key: str) -> None:
+        with self._lock:
+            self._failures.pop(client_key, None)
 
 
 # ==========================================================================
@@ -248,10 +386,25 @@ class Runtime:
     #: parsing that back out of "start flashnext" would be a client reading
     #: English.
     busy: dict[str, str] | None = None
+    reconcile_enabled: bool = True
     reconcile_pending: bool = False
     #: True once `_reconcile_after_bind` timed out without winning our own port,
     #: preventing `_recover_desired` from launching models on a rival's box (R4).
     bind_failed: bool = False
+    #: Incremented on every mutation start and completion so a background poll
+    #: that started before a mutation cannot overwrite fresher liveness/state.
+    mutation_epoch: int = 0
+    #: Epoch recorded whenever a mutation completes (including early abort or
+    #: exception); GET /api/state refreshes on demand if state_epoch lags it.
+    completed_mutation_epoch: int = 0
+    #: Mutation epoch at which `rt.state` was most recently built.
+    state_epoch: int = 0
+    _state_refresh_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    #: Monotonic id for each claimed mutation, plus any ids aborted before their
+    #: worker thread even entered Control.start().
+    active_mutation_id: int = 0
+    aborted_mutations: set[int] = field(default_factory=set)
+    sessions: _SessionStore = field(default_factory=_SessionStore)
     first_state: asyncio.Event = field(default_factory=asyncio.Event)
     #: A nonce this process invents at startup and echoes from /api/health.
     #: ``_reconcile_after_bind`` requires it back before it will start a model.
@@ -333,7 +486,7 @@ def _collect_facts(rt: Runtime) -> dict[str, Any]:
                 })
         except Exception:  # noqa: BLE001 - the reaper must never break the poll
             log.exception("offload reaper failed")
-    live = rt.routes.refresh()
+    live = rt.routes.fetch_live()
     uptimes: dict[str, float | None] = {}
     for key, view in live.items():
         started = _unit_started_at(rt, view.unit, view.pid)
@@ -457,7 +610,7 @@ def _mixed_sentence(beside: dict[int, int], full_ctx: int) -> str | None:
     return "; ".join(parts)
 
 
-async def build_state(rt: Runtime) -> dict[str, Any]:
+async def build_state(rt: Runtime, *, commit_live: bool = True) -> dict[str, Any]:
     """The one JSON document the page renders from.
 
     Every field is either a registry fact, a systemd fact, or a number the
@@ -465,8 +618,11 @@ async def build_state(rt: Runtime) -> dict[str, Any]:
     nothing is computed twice: ``/api/state`` is the only shape, and the page
     has no second source to disagree with it.
     """
+    epoch_before = rt.mutation_epoch
     facts = await asyncio.to_thread(_collect_facts, rt)
     live: dict[str, _routes.LiveView] = facts["live"]
+    if commit_live and epoch_before == rt.mutation_epoch:
+        rt.routes.install_snapshot(live)
     desired: _desired.Desired = facts["desired"]
 
     model_rows: list[dict[str, Any]] = []
@@ -589,12 +745,76 @@ def _state_changed(old: dict[str, Any], new: dict[str, Any]) -> bool:
     return _comparable(old) != _comparable(new)
 
 
-_VOLATILE_METRIC_KEYS = ("gen_tok_s", "gen_tok_s_avg", "kv_usage_perc", "gen_state")
+_VOLATILE_METRIC_KEYS = frozenset({
+    "gen_tok_s",
+    "gen_tok_s_avg",
+    "gen_tok_s_last",
+    "gen_last_age_s",
+    "gen_requests",
+    "gen_reason",
+    "gen_state",
+    "gen_stats",
+    "prefill_tok_s",
+    "prefill_tok_s_avg",
+    "prefill_tok_s_last",
+    "prefill_last_age_s",
+    "prefill_requests",
+    "prefill_reason",
+    "prefill_state",
+    "ttft_s",
+    "ttft_s_avg",
+    "ttft_s_last",
+    "ttft_last_age_s",
+    "ttft_requests",
+    "ttft_reason",
+    "ttft_state",
+    "kv_usage_perc",
+    "avg_prompt_tokens",
+    "prompt_token_count",
+    "prompt_stats",
+    "requests_succeeded",
+    "prefix_hit_rate",
+    "prefix_hit_rate_gpu",
+    "prefix_hit_rate_cpu",
+    "tokens",
+})
+_VOLATILE_VLLM_KEYS = _VOLATILE_METRIC_KEYS | frozenset({
+    "hist",
+    "prompt_tok_s",
+    "prompt_tokens_total",
+    "gen_tokens_total",
+    "prefix_hits",
+    "prefix_queries",
+    "requests_success",
+    "tpot_ms",
+})
 
 
 def _comparable(doc: dict[str, Any]) -> str:
     stripped = dict(doc)
     stripped.pop("generated_at", None)
+    stripped.pop("uptime_s", None)
+    stripped.pop("server_uptime_s", None)
+    gpu = stripped.get("gpu")
+    if isinstance(gpu, dict):
+        stripped["gpu"] = {"total_mib": gpu.get("total_mib")}
+    gpu_v1 = stripped.get("gpu_v1")
+    if isinstance(gpu_v1, dict):
+        stripped["gpu_v1"] = {
+            "ok": gpu_v1.get("ok"),
+            "name": gpu_v1.get("name"),
+            "mem_total_mib": gpu_v1.get("mem_total_mib"),
+            "error": gpu_v1.get("error"),
+        }
+    vllm = stripped.get("vllm")
+    if isinstance(vllm, dict):
+        stripped["vllm"] = {k: v for k, v in vllm.items() if k not in _VOLATILE_VLLM_KEYS}
+    boot = stripped.get("boot")
+    if isinstance(boot, dict):
+        stripped["boot"] = {k: v for k, v in boot.items() if k != "elapsed_s"}
+    headroom = stripped.get("headroom")
+    if isinstance(headroom, dict):
+        stripped["headroom"] = {k: v for k, v in headroom.items() if k != "free_mib"}
     rows = []
     for row in stripped.get("models") or []:
         row = dict(row)
@@ -612,9 +832,37 @@ def _comparable(doc: dict[str, Any]) -> str:
 # ==========================================================================
 
 
+def _install_state(
+    rt: Runtime,
+    fresh: dict[str, Any],
+    epoch_before: int,
+    *,
+    always_publish: bool = False,
+) -> bool:
+    """Atomically install ``fresh`` into ``rt.state`` when ``epoch_before`` is
+    at least as new as both the latest completed mutation and the currently
+    installed state. Overlays live ``rt.busy`` and publishes an SSE ``state``
+    frame whenever the comparable state changed so on-demand ``/api/state``
+    refreshes never suppress ``_poll_loop``'s broadcast."""
+    min_epoch = max(rt.completed_mutation_epoch, rt.state_epoch)
+    if epoch_before < min_epoch:
+        return False
+    if fresh.get("busy") != rt.busy:
+        fresh = {**fresh, "busy": rt.busy}
+    prev = rt.state
+    changed = always_publish or not prev or _state_changed(prev, fresh)
+    rt.state = fresh
+    rt.state_epoch = epoch_before
+    rt.first_state.set()
+    if changed:
+        rt.hub.publish("state", fresh)
+    return True
+
+
 async def _poll_loop(rt: Runtime) -> None:
     """Rebuild ``/api/state`` on a timer and publish it when it changes."""
     while True:
+        epoch_before = rt.mutation_epoch
         try:
             state = await build_state(rt)
         except asyncio.CancelledError:
@@ -623,13 +871,11 @@ async def _poll_loop(rt: Runtime) -> None:
             log.exception("state poll failed")
             await asyncio.sleep(POLL_INTERVAL_S)
             continue
-        changed = _state_changed(rt.state, state)
-        rt.state = state
-        rt.first_state.set()
-        if changed:
-            rt.hub.publish("state", state)
-        # v1's page paints the live strip from this every poll, changed or not.
-        rt.hub.publish("telemetry", _legacy.telemetry_payload(state))
+        if (epoch_before == rt.mutation_epoch or not rt.state) and _install_state(
+            rt, state, epoch_before
+        ):
+            # v1's page paints the live strip from this every poll, changed or not.
+            rt.hub.publish("telemetry", _legacy.telemetry_payload(rt.state))
         _recover_desired(rt)
         await asyncio.sleep(POLL_INTERVAL_S)
 
@@ -655,7 +901,7 @@ def _recover_desired(rt: Runtime) -> None:
     documented Xid history, one persistent fault meant the box served nothing
     until somebody noticed.
     """
-    if rt.busy is not None or rt.reconcile_pending or rt.bind_failed:  # a mutation or startup reconcile is in flight, or we never won the port
+    if not rt.reconcile_enabled or rt.busy is not None or rt.reconcile_pending or rt.bind_failed:  # --no-reconcile, mutation/reconcile in flight, or lost bind
         return
     try:
         want = _desired.load(rt.settings.desired_path)
@@ -803,29 +1049,76 @@ async def _reconcile_after_bind(
             return None
 
         async with rt.lock:
-            want = await asyncio.to_thread(_desired.load, rt.settings.desired_path)
-            target_key = want.main or (want.residents[0] if want.residents else "reconcile")
-            rt.busy = {"action": "reconcile", "key": target_key, "label": "reconcile"}
-            rt.hub.publish(
-                "notice",
-                {
-                    "level": "info",
-                    "reason": "reconciling",
-                    "message": f"listening on {rt.settings.base_url}; reconciling desired state",
-                    "desired": {"main": want.main, "residents": list(want.residents)},
-                },
-            )
+            rt.mutation_epoch += 1
+            rt.active_mutation_id += 1
+            mut_id = rt.active_mutation_id
+            rt.busy = {"action": "reconcile", "key": "", "label": "reconcile"}
             try:
-                result = await asyncio.to_thread(
-                    lambda: rt.control.reconcile(
-                        want, on_progress=_progress_publisher(rt.hub, target_key, rt.boot)
-                    )
+                want = await asyncio.to_thread(_desired.load, rt.settings.desired_path)
+                active_key = [want.main or (want.residents[0] if want.residents else "reconcile")]
+                rt.busy = {"action": "reconcile", "key": active_key[0], "label": "reconcile"}
+                rt.hub.publish(
+                    "notice",
+                    {
+                        "level": "info",
+                        "reason": "reconciling",
+                        "message": f"listening on {rt.settings.base_url}; reconciling desired state",
+                        "desired": {"main": want.main, "residents": list(want.residents)},
+                    },
                 )
+                if mut_id in rt.aborted_mutations:
+                    rt.aborted_mutations.discard(mut_id)
+                    return None
+
+                def _on_model_start(model_key: str) -> None:
+                    active_key[0] = model_key
+                    rt.busy = {
+                        "action": "reconcile",
+                        "key": model_key,
+                        "label": f"reconcile {model_key}",
+                    }
+
+                def _reconcile_progress(event: Any) -> None:
+                    k = active_key[0]
+                    rt.boot.record(k, event.kind, event.marker_index, event.elapsed_s, getattr(event, "text", ""))
+                    rt.hub.publish(
+                        "progress",
+                        {
+                            "key": k,
+                            "kind": event.kind,
+                            "text": event.text,
+                            "marker_index": event.marker_index,
+                            "elapsed_s": round(event.elapsed_s, 1),
+                        },
+                    )
+
+                def _call_reconcile() -> Any:
+                    reconcile_fn = rt.control.reconcile
+                    try:
+                        sig = inspect.signature(reconcile_fn)
+                        accepts_model_cb = (
+                            "on_model_start" in sig.parameters
+                            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                        )
+                    except (TypeError, ValueError):
+                        accepts_model_cb = False
+                    if accepts_model_cb:
+                        return reconcile_fn(
+                            want,
+                            on_progress=_reconcile_progress,
+                            on_model_start=_on_model_start,
+                        )
+                    return reconcile_fn(want, on_progress=_reconcile_progress)
+
+                result = await asyncio.to_thread(_call_reconcile)
+                rt.mutation_epoch += 1
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(rt.routes.refresh)
                 _publish_reconciliation(rt.hub, result)
             finally:
                 rt.busy = None
+                rt.mutation_epoch += 1
+                rt.completed_mutation_epoch = rt.mutation_epoch
         return result
     finally:
         rt.reconcile_pending = False
@@ -897,17 +1190,43 @@ def _accepted(action: str, key: str, **extra: Any) -> JSONResponse:
     return JSONResponse({"accepted": True, "action": action, "model": key, **extra}, status_code=202)
 
 
+def _accepts_kwarg(fn: Any, name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return name in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
 def _trigger_abort(rt: Runtime, key: str | None) -> bool:
     """Signal an abort in-memory immediately and stop the unit off the event loop.
 
-    Returns whether a boot was in flight to cancel. The announcement is the
-    boot's own result (``_publish_result``: warn/aborted), published once the
-    cancel has happened, so nothing is announced here.
+    Returns whether a boot was in flight to cancel. Handles both boots already
+    inside ``Control.start`` (with generation pinning so a delayed stop never
+    kills a subsequent boot) and boots accepted via 202 whose worker thread has
+    not entered ``Control.start`` yet.
     """
-    if not rt.control.abort(key, stop_unit=False):
-        return False
-    asyncio.create_task(asyncio.to_thread(rt.control.abort, key, stop_unit=True))
-    return True
+    gen_fn = getattr(rt.control, "boot_generation", None)
+    gen = gen_fn(key) if (key is not None and callable(gen_fn)) else None
+    abort_fn = rt.control.abort
+    if abort_fn(key, stop_unit=False):
+        if gen is not None and _accepts_kwarg(abort_fn, "generation"):
+            asyncio.create_task(
+                asyncio.to_thread(abort_fn, key, stop_unit=True, generation=gen)
+            )
+        else:
+            asyncio.create_task(asyncio.to_thread(abort_fn, key, stop_unit=True))
+        return True
+    if (
+        rt.busy is not None
+        and rt.busy.get("action") in ("start", "switch", "reconcile")
+        and (key is None or rt.busy.get("key") == key)
+    ):
+        rt.aborted_mutations.add(rt.active_mutation_id)
+        return True
+    return False
 
 
 def _precheck(rt: Runtime, key: str, action: str) -> JSONResponse | None:
@@ -987,6 +1306,28 @@ _UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _EXTRA_STATE_PATHS = frozenset({"/tokenize", "/detokenize", "/metrics"})
 _LIVENESS_PASSTHROUGH_PATHS = frozenset({"/health", "/ping"})
 _SAFE_HEALTH_METHODS = frozenset({"GET", "HEAD"})
+_PROXY_FORWARD_HEADERS = ("forwarded", "x-forwarded-for", "x-real-ip")
+_WILDCARD_HOSTS = frozenset({"0.0.0.0", "::"})
+_DEFAULT_PROXY_PORTS = frozenset({80, 443})
+_SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
+    ("X-Content-Type-Options", "nosniff"),
+    ("X-Frame-Options", "DENY"),
+    # `same-origin` (not `no-referrer`): omits Referer on every cross-origin
+    # request while letting Chromium send the real same-origin `Origin` header
+    # on `<form method="post" action="/api/auth/login">` instead of `Origin: null`.
+    ("Referrer-Policy", "same-origin"),
+    ("Permissions-Policy", "camera=(), microphone=(), geolocation=()"),
+)
+_DASHBOARD_CSP = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "connect-src 'self'; "
+    "frame-ancestors 'none'; "
+    "base-uri 'none'; "
+    "form-action 'self'"
+)
 
 
 def _cli_host_args(argv: Sequence[str]) -> list[str]:
@@ -1045,28 +1386,106 @@ def _strip_ipv6_brackets(host: str) -> str:
     return h
 
 
-def _allowed_hostnames(settings: _settings.Settings, *, allow_test_host: bool) -> frozenset[str]:
-    hosts: set[str] = set(_settings.LOOPBACK_HOSTS)
+def _local_interface_ips() -> frozenset[str]:
+    """Best-effort non-blocking discovery of local non-wildcard interface IPs
+    for wildcard binds (0.0.0.0 / ::) when Bearer auth is active. Uses UDP
+    getsockname (zero packets, zero DNS lookups)."""
+    ips: set[str] = set()
+    for family, target in ((socket.AF_INET, ("192.0.2.1", 80)), (socket.AF_INET6, ("2001:db8::1", 80))):
+        try:
+            with socket.socket(family, socket.SOCK_DGRAM) as s:
+                s.connect(target)
+                addr = s.getsockname()[0]
+            parsed = ipaddress.ip_address(addr.split("%", 1)[0])
+            if not parsed.is_unspecified:
+                ips.add(str(parsed).lower())
+        except OSError:
+            continue
+    return frozenset(ips)
+
+
+def _parse_extra_hosts(raw_env: str) -> dict[str, set[int] | None]:
+    """Parse ``SERVEDECK_EXTRA_HOSTS`` entries as ``host`` (allows own_ports +
+    80/443 + portless) or ``host:port`` / ``[ipv6]:port`` (pins that port)."""
+    parsed: dict[str, set[int] | None] = {}
+    for item in raw_env.split(","):
+        raw = item.strip().lower()
+        if (
+            not raw
+            or any(c in raw for c in ("@", "/", "\\", "?", "#", "%"))
+            or any(ch.isspace() for ch in raw)
+        ):
+            continue
+        # Bare IPv6 address without brackets (e.g. "fd00::1") — wrap before urlsplit.
+        candidate = f"[{raw}]" if raw.count(":") >= 2 and not raw.startswith("[") else raw
+        try:
+            parts = urlsplit(f"http://{candidate}")
+            hostname = parts.hostname
+            port = parts.port
+        except ValueError:
+            continue
+        if not hostname or hostname in _WILDCARD_HOSTS:
+            continue
+        canonical = f"[{hostname}]" if ":" in hostname else hostname
+        expected = f"{canonical}:{port}" if port is not None else canonical
+        if candidate != expected:
+            continue
+        if port is not None:
+            if not 1 <= port <= 65535:
+                continue
+            existing = parsed.get(hostname)
+            if existing is None and hostname in parsed:
+                continue  # bare host entry already allows own + 80/443
+            parsed.setdefault(hostname, set()).add(port)
+        else:
+            parsed[hostname] = None
+    return parsed
+
+
+def _allowed_host_rules(
+    settings: _settings.Settings, *, allow_test_host: bool, request: Request | None = None
+) -> dict[str, set[int] | None]:
+    """Map allowed hostname -> explicit extra ports (empty set = own_ports only,
+    None = own_ports | {80, 443} and portless Host)."""
+    rules: dict[str, set[int] | None] = {h: set() for h in _settings.LOOPBACK_HOSTS}
     if settings.api_token is not None:
         listen_l = _strip_ipv6_brackets(settings.listen_host).lower()
-        if (
-            listen_l
-            and not _settings.is_loopback_host(listen_l)
-            and listen_l not in ("0.0.0.0", "::")
-        ):
-            hosts.add(listen_l)
-        extra_raw = os.environ.get("SERVEDECK_EXTRA_HOSTS", "")
-        for item in extra_raw.split(","):
-            entry_l = _strip_ipv6_brackets(item).lower()
-            if (
-                entry_l
-                and not any(c in entry_l for c in ("@", "/", "\\", "?", "#", "%"))
-                and not any(ch.isspace() for ch in entry_l)
-            ):
-                hosts.add(entry_l)
+        if listen_l in _WILDCARD_HOSTS:
+            for ip in _local_interface_ips():
+                rules.setdefault(ip, set())
+        elif listen_l and not _settings.is_loopback_host(listen_l):
+            rules.setdefault(listen_l, set())
+        if request is not None:
+            server = request.scope.get("server")
+            if isinstance(server, (tuple, list)) and len(server) >= 1 and isinstance(server[0], str):
+                bind_l = _strip_ipv6_brackets(server[0]).lower()
+                if bind_l in _WILDCARD_HOSTS:
+                    for ip in _local_interface_ips():
+                        rules.setdefault(ip, set())
+                elif (
+                    bind_l
+                    and bind_l != "testserver"
+                    and not bind_l.startswith("/")
+                    and not _settings.is_loopback_host(bind_l)
+                ):
+                    rules.setdefault(bind_l, set())
+        for host, ports in _parse_extra_hosts(os.environ.get("SERVEDECK_EXTRA_HOSTS", "")).items():
+            if ports is None:
+                rules[host] = None
+            elif host not in rules or rules[host] is not None:
+                rules.setdefault(host, set()).update(ports)
     if allow_test_host:
-        hosts.add("testserver")
-    return frozenset(hosts)
+        rules.setdefault("testserver", set())
+    return rules
+
+
+def _allowed_hostnames(settings: _settings.Settings, *, allow_test_host: bool) -> frozenset[str]:
+    return frozenset(_allowed_host_rules(settings, allow_test_host=allow_test_host))
+
+
+def _is_uds_scope(request: Request) -> bool:
+    server = request.scope.get("server")
+    return isinstance(server, (tuple, list)) and len(server) >= 2 and server[1] is None
 
 
 def _own_ports(request: Request, settings: _settings.Settings, *, allow_test_host: bool) -> set[int]:
@@ -1083,37 +1502,197 @@ def _own_ports(request: Request, settings: _settings.Settings, *, allow_test_hos
     return {settings.listen_port}
 
 
-def _host_header_allowed(
-    request: Request, settings: _settings.Settings, *, allow_test_host: bool
-) -> bool:
+def _parse_host_header(request: Request) -> tuple[str, int | None] | None:
     host_values = request.headers.getlist("host")
     if len(host_values) != 1:
-        return False
+        return None
     raw_host = host_values[0].strip().lower()
     if (
         not raw_host
         or any(c in raw_host for c in ("@", "/", "\\", "?", "#", "%"))
         or any(ch.isspace() for ch in raw_host)
     ):
-        return False
+        return None
     try:
         parts = urlsplit(f"http://{raw_host}")
         hostname = parts.hostname
         port = parts.port
     except ValueError:
-        return False
+        return None
     if hostname is None:
-        return False
+        return None
     canonical = f"[{hostname}]" if ":" in hostname else hostname
     expected = f"{canonical}:{port}" if port is not None else canonical
     if raw_host != expected:
+        return None
+    return hostname, port
+
+
+def _host_header_allowed(
+    request: Request, settings: _settings.Settings, *, allow_test_host: bool
+) -> bool:
+    parsed = _parse_host_header(request)
+    if parsed is None:
         return False
-    if hostname not in _allowed_hostnames(settings, allow_test_host=allow_test_host):
+    hostname, port = parsed
+    rules = _allowed_host_rules(settings, allow_test_host=allow_test_host, request=request)
+    if hostname not in rules:
         return False
+    extra_ports = rules[hostname]
     own_ports = _own_ports(request, settings, allow_test_host=allow_test_host)
     if port is not None:
-        return 1 <= port <= 65535 and port in own_ports
-    return (allow_test_host and hostname == "testserver") or 80 in own_ports
+        if not 1 <= port <= 65535:
+            return False
+        if port in own_ports:
+            return True
+        if extra_ports is None:
+            return port in _DEFAULT_PROXY_PORTS
+        return port in extra_ports
+    # Portless Host header
+    if allow_test_host and hostname == "testserver":
+        return True
+    if 80 in own_ports:
+        return True
+    if settings.api_token is not None and _is_uds_scope(request) and hostname in _settings.LOOPBACK_HOSTS:
+        return True
+    if extra_ports is None:
+        return True
+    return bool(extra_ports & _DEFAULT_PROXY_PORTS)
+
+
+def _is_https_request(request: Request) -> bool:
+    if request.url.scheme == "https":
+        return True
+    xfp = request.headers.get("x-forwarded-proto", "")
+    first = xfp.split(",", 1)[0].strip().lower()
+    return first == "https"
+
+
+def _session_cookie_from(request: Request) -> str | None:
+    https = _is_https_request(request)
+    val = request.cookies.get(_SESSION_COOKIE_HTTPS)
+    if val:
+        return val
+    if not https:
+        return request.cookies.get(_SESSION_COOKIE_HTTP)
+    return None
+
+
+def _wants_html(request: Request) -> bool:
+    accept = request.headers.get("accept", "")
+    if not accept:
+        return False
+    for part in accept.split(","):
+        media = part.split(";", 1)[0].strip().lower()
+        if media == "text/html":
+            return True
+    return False
+
+
+def _has_proxy_headers(request: Request) -> bool:
+    return any(request.headers.getlist(h) for h in _PROXY_FORWARD_HEADERS)
+
+
+def _apply_security_headers(response: Response, *, csp: str | None = None) -> Response:
+    for header, value in _SECURITY_HEADERS:
+        response.headers.setdefault(header, value)
+    if csp is not None:
+        response.headers.setdefault("Content-Security-Policy", csp)
+    return response
+
+
+def _render_login_html(
+    request: Request,
+    *,
+    status_code: int = 200,
+    error_message: str | None = None,
+    include_www_auth: bool = False,
+) -> HTMLResponse:
+    nonce = secrets.token_urlsafe(16)
+    csrf_token = secrets.token_urlsafe(32)
+    https = _is_https_request(request)
+    err_html = (
+        f'<p class="err" role="alert">{html.escape(error_message)}</p>'
+        if error_message
+        else ""
+    )
+    body = (
+        "<!doctype html>"
+        '<html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        "<title>servedeck — Sign in</title>"
+        f'<style nonce="{nonce}">'
+        "body{font-family:system-ui,-apple-system,sans-serif;background:#111318;color:#e7e9ee;"
+        "margin:0;min-height:100vh;display:grid;place-items:center;padding:24px}"
+        ".card{width:100%;max-width:380px;background:#1a1d24;border:1px solid #2b303c;"
+        "border-radius:10px;padding:24px;box-sizing:border-box}"
+        "h1{margin:0 0 8px;font-size:18px}p{margin:0 0 16px;font-size:13px;color:#a9b0be}"
+        "label{display:block;font-size:12px;margin-bottom:6px;color:#cfd5e1}"
+        "input[type=password]{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:6px;"
+        "border:1px solid #384052;background:#111318;color:#fff;font-size:14px;margin-bottom:14px}"
+        "button{width:100%;padding:10px 14px;border:0;border-radius:6px;background:#3b82f6;"
+        "color:#fff;font-weight:600;font-size:14px;cursor:pointer}"
+        ".err{color:#fecaca;background:#451a1a;border:1px solid #7f1d1d;border-radius:6px;"
+        "padding:8px 10px;margin-bottom:14px;font-size:13px}"
+        "</style></head><body>"
+        '<main class="card"><h1>servedeck</h1>'
+        "<p>Enter the server API token from SERVEDECK_API_TOKEN_FILE to access the dashboard.</p>"
+        f"{err_html}"
+        '<form method="post" action="/api/auth/login" autocomplete="off">'
+        f'<input type="hidden" name="csrf_token" value="{html.escape(csrf_token)}">'
+        '<label for="tok">API Token</label>'
+        '<input id="tok" name="token" type="password" autocomplete="current-password" required autofocus>'
+        '<button type="submit">Sign in</button>'
+        "</form></main></body></html>"
+    )
+    headers = {
+        "Cache-Control": "no-store",
+        "Content-Security-Policy": (
+            f"default-src 'none'; style-src 'nonce-{nonce}'; "
+            "form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+        ),
+    }
+    if include_www_auth:
+        headers["WWW-Authenticate"] = 'Bearer realm="servedeck"'
+    resp = HTMLResponse(body, status_code=status_code, headers=headers)
+    # TODO(security): plain-HTTP local/LAN dashboard mode cannot set Secure on
+    # the login CSRF cookie without breaking http://127.0.0.1 / LAN browsers;
+    # set Secure automatically whenever the request arrives over HTTPS.
+    resp.set_cookie(
+        key=_LOGIN_CSRF_COOKIE,
+        value=csrf_token,
+        httponly=True,
+        samesite="strict",
+        secure=https,
+        path="/",
+        max_age=900,
+    )
+    return _apply_security_headers(resp)
+
+
+def _set_session_cookie(response: Response, request: Request, raw_sid: str) -> None:
+    https = _is_https_request(request)
+    # TODO(security): plain-HTTP loopback/LAN mode omits Secure so browsers
+    # send the HttpOnly session cookie over http://127.0.0.1; HTTPS deployments
+    # automatically use the __Host- cookie prefix with Secure=True.
+    cookie_name = _SESSION_COOKIE_HTTPS if https else _SESSION_COOKIE_HTTP
+    response.set_cookie(
+        key=cookie_name,
+        value=raw_sid,
+        httponly=True,
+        samesite="strict",
+        secure=https,
+        path="/",
+        max_age=int(_SESSION_ABS_TTL_S),
+    )
+
+
+def _clear_session_cookies(response: Response, request: Request) -> None:
+    https = _is_https_request(request)
+    response.delete_cookie(_SESSION_COOKIE_HTTP, path="/")
+    # RFC 6265bis: __Host- cookies must always carry Secure=True.
+    response.delete_cookie(_SESSION_COOKIE_HTTPS, path="/", secure=True)
+    response.delete_cookie(_LOGIN_CSRF_COOKIE, path="/", secure=https)
 
 
 def _parse_bearer_token(header_value: str) -> bytes | None:
@@ -1129,17 +1708,23 @@ def _parse_bearer_token(header_value: str) -> bytes | None:
 
 
 def _unauthorized_response() -> JSONResponse:
-    return JSONResponse(
-        {"error": "unauthorized"},
-        status_code=401,
-        headers={"WWW-Authenticate": 'Bearer realm="servedeck"'},
+    return _apply_security_headers(
+        JSONResponse(
+            {"error": "unauthorized"},
+            status_code=401,
+            headers={
+                "WWW-Authenticate": 'Bearer realm="servedeck"',
+                "Cache-Control": "no-store",
+            },
+        )
     )
 
 
 def _make_security_guard(rt: Runtime, *, allow_test_host: bool) -> Callable[[Request, Callable[[Request], Any]], Any]:
     """Outermost LIFO middleware enforcing Layer-3 bind/peer isolation, strict
-    ``Host`` allowlisting (always on), and constant-time Bearer auth whenever
-    ``SERVEDECK_API_TOKEN_FILE`` is configured."""
+    ``Host`` allowlisting (always on), constant-time Bearer or HttpOnly browser
+    session auth whenever ``SERVEDECK_API_TOKEN_FILE`` is configured, dot-segment
+    rejection, and HTTP security headers."""
 
     async def _security_guard(request: Request, call_next: Callable[[Request], Any]) -> Any:
         token = rt.settings.api_token
@@ -1160,7 +1745,9 @@ def _make_security_guard(rt: Runtime, *, allow_test_host: bool) -> Callable[[Req
                     client_host,
                     request.url.path,
                 )
-                return JSONResponse({"error": "non_loopback_requires_token"}, status_code=403)
+                return _apply_security_headers(
+                    JSONResponse({"error": "non_loopback_requires_token"}, status_code=403)
+                )
             allowed_binds = (
                 _settings.LOOPBACK_HOSTS
                 | _settings.LOOPBACK_PEER_IPS
@@ -1179,43 +1766,94 @@ def _make_security_guard(rt: Runtime, *, allow_test_host: bool) -> Callable[[Req
                     client_host,
                     request.url.path,
                 )
-                return JSONResponse({"error": "non_loopback_requires_token"}, status_code=403)
+                return _apply_security_headers(
+                    JSONResponse({"error": "non_loopback_requires_token"}, status_code=403)
+                )
 
         if not _host_header_allowed(request, rt.settings, allow_test_host=allow_test_host):
-            return JSONResponse({"error": "invalid_host"}, status_code=403)
+            return _apply_security_headers(JSONResponse({"error": "invalid_host"}, status_code=403))
 
         request.state.authenticated = False
+        request.state.auth_method = "none"
+        request.state.csrf_token = None
+        path = request.url.path
+        method = request.method.upper()
+        raw_path = request.scope.get("raw_path")
+
         if token is not None:
             auth_headers = request.headers.getlist("authorization")
             has_auth = len(auth_headers) > 0
-            authed = False
+            bearer_authed = False
             if len(auth_headers) == 1:
                 got = _parse_bearer_token(auth_headers[0])
-                authed = got is not None and hmac.compare_digest(got, token)
+                bearer_authed = got is not None and hmac.compare_digest(got, token)
+            session = None if has_auth else rt.sessions.get(_session_cookie_from(request))
+
+            if bearer_authed:
+                request.state.authenticated = True
+                request.state.auth_method = "bearer"
+            elif session is not None:
+                request.state.authenticated = True
+                request.state.auth_method = "session"
+                request.state.csrf_token = session.csrf_token
+
             loopback_peers = _settings.LOOPBACK_PEER_IPS | (
                 {"testclient"} if allow_test_host else set()
             )
             peer_is_loopback = peer_norm is not None and peer_norm in loopback_peers
-            path = request.url.path
-            method = request.method.upper()
-            raw_path = request.scope.get("raw_path")
-            if (
+            parsed_host = _parse_host_header(request)
+            host_is_loopback = parsed_host is not None and (
+                parsed_host[0] in _settings.LOOPBACK_HOSTS
+                or (allow_test_host and parsed_host[0] == "testserver")
+            )
+            direct_loopback_health = (
                 method in _SAFE_HEALTH_METHODS
                 and (path == "/api/health" or path in _LIVENESS_PASSTHROUGH_PATHS)
                 and raw_path in (None, b"", path.encode("ascii"))
-            ):
-                if has_auth:
-                    if not authed:
-                        return _unauthorized_response()
-                    request.state.authenticated = True
-                elif not peer_is_loopback:
-                    return _unauthorized_response()
-            else:
-                if not authed:
-                    return _unauthorized_response()
-                request.state.authenticated = True
+                and peer_is_loopback
+                and host_is_loopback
+                and not _has_proxy_headers(request)
+            )
+            auth_surface = (
+                (method == "GET" and path in ("/auth/login", "/api/auth/session"))
+                or (method == "POST" and path == "/api/auth/login")
+            )
 
-        return await call_next(request)
+            if direct_loopback_health:
+                if has_auth and not bearer_authed:
+                    return _unauthorized_response()
+            elif auth_surface:
+                if has_auth and not bearer_authed:
+                    return _unauthorized_response()
+            elif not request.state.authenticated:
+                if method == "GET" and path == "/" and _wants_html(request):
+                    return _render_login_html(request, status_code=401, include_www_auth=True)
+                return _unauthorized_response()
+
+            # Cookie-authenticated unsafe requests MUST carry a valid CSRF token
+            # in addition to passing _same_origin_only. Exempt /api/auth/login
+            # itself: form logins validate _LOGIN_CSRF_COOKIE in auth_login(),
+            # and JSON logins validate the shared API token in the body.
+            if (
+                request.state.auth_method == "session"
+                and method in _UNSAFE_METHODS
+                and path != "/api/auth/login"
+            ):
+                got_csrf = request.headers.get("x-servedeck-csrf", "")
+                expected_csrf = request.state.csrf_token or ""
+                if not got_csrf or not hmac.compare_digest(got_csrf, expected_csrf):
+                    return _apply_security_headers(
+                        JSONResponse({"error": "invalid_csrf"}, status_code=403)
+                    )
+
+        if _gateway._has_invalid_path(request):
+            return _apply_security_headers(
+                JSONResponse({"error": "invalid_path"}, status_code=400)
+            )
+
+        response = await call_next(request)
+        csp = _DASHBOARD_CSP if (method == "GET" and path in ("/", "/index.html")) else None
+        return _apply_security_headers(response, csp=csp)
 
     return _security_guard
 
@@ -1238,23 +1876,36 @@ async def _same_origin_only(request: Request, call_next: Callable[[Request], Any
     a local tool calling the OpenAI API from a browser page is a use case, not
     an attack, and it cannot change anything.
     """
-    path = request.url.path
+    path = _gateway._normalize_path(request.url.path)
     if request.method in _UNSAFE_METHODS and (
         path.startswith("/api/") or path in _EXTRA_STATE_PATHS
     ):
-        origin = request.headers.get("origin")
-        if origin is not None and not _origin_is_ours(request, origin):
+        origins = request.headers.getlist("origin")
+        if len(origins) > 1 or (len(origins) == 1 and not _origin_is_ours(request, origins[0])):
+            bad_origin = ", ".join(origins)
             return JSONResponse(
                 {
                     "error": "cross_origin",
                     "message": (
-                        f"refusing a {request.method} from {origin}: the servedeck control API "
+                        f"refusing a {request.method} from {bad_origin}: the servedeck control API "
                         "is only writable from its own page or from a terminal"
                     ),
                 },
                 status_code=403,
             )
-        sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        sfs_raw = request.headers.getlist("sec-fetch-site")
+        if len(sfs_raw) > 1:
+            return JSONResponse(
+                {
+                    "error": "cross_origin",
+                    "message": (
+                        f"refusing a {request.method} with multiple Sec-Fetch-Site headers: "
+                        "the servedeck control API is only writable from its own page or from a terminal"
+                    ),
+                },
+                status_code=403,
+            )
+        sec_fetch_site = (sfs_raw[0] if sfs_raw else "").strip().lower()
         if sec_fetch_site and sec_fetch_site != "same-origin":
             return JSONResponse(
                 {
@@ -1270,12 +1921,8 @@ async def _same_origin_only(request: Request, call_next: Callable[[Request], Any
 
 
 def _origin_is_ours(request: Request, origin: str) -> bool:
-    """True when ``origin`` names this server's own host:port.
-
-    Both loopback spellings count: the page is served at 127.0.0.1 but VS Code
-    and the operator's bookmarks reach it as localhost, and a browser sends
-    whichever one is in the address bar.
-    """
+    """True when ``origin`` names this server's own host:port (or a configured
+    ``SERVEDECK_EXTRA_HOSTS`` reverse-proxy origin when Bearer auth is active)."""
     raw = origin.strip()
     if not raw or "%" in raw or any(ch.isspace() for ch in raw):
         return False
@@ -1289,20 +1936,24 @@ def _origin_is_ours(request: Request, origin: str) -> bool:
     if parts.path != "" or parts.query or parts.fragment or parts.username or parts.password:
         return False
     port = parsed_port if parsed_port is not None else (443 if parts.scheme == "https" else 80)
-    # The configured listen port, not only the request URL's: behind a test
-    # client (and behind any proxy) the request URL carries no port at all,
-    # and a guard that then rejected the page's own origin would break the
-    # dashboard instead of protecting it.
+    hostname = parts.hostname.lower()
     own_ports = {request.url.port or 0}
     rt = getattr(request.app.state, "rt", None)
-    allowed_hosts: frozenset[str] = _settings.LOOPBACK_HOSTS
-    if rt is not None:
-        own_ports.update(_own_ports(request, rt.settings, allow_test_host=True))
-        allowed_hosts = _allowed_hostnames(rt.settings, allow_test_host=False)
-    return parts.hostname.lower() in allowed_hosts and port in own_ports
+    if rt is None:
+        return hostname in _settings.LOOPBACK_HOSTS and port in own_ports
+    own_ports.update(_own_ports(request, rt.settings, allow_test_host=True))
+    rules = _allowed_host_rules(rt.settings, allow_test_host=False, request=request)
+    if hostname not in rules:
+        return False
+    extra_ports = rules[hostname]
+    if port in own_ports:
+        return True
+    if extra_ports is None:
+        return port in _DEFAULT_PROXY_PORTS
+    return port in extra_ports
 
 
-def _claim(rt: Runtime, action: str, key: str, label: str) -> None:
+def _claim(rt: Runtime, action: str, key: str, label: str) -> int:
     """Mark servedeck busy in the handler, before the work is scheduled.
 
     ``_run_mutation`` used to set ``busy`` itself, which happens only once the
@@ -1311,72 +1962,114 @@ def _claim(rt: Runtime, action: str, key: str, label: str) -> None:
     A handler calls this immediately after a clean precheck, with no ``await``
     in between, which is what makes the check-then-claim atomic.
     """
+    rt.mutation_epoch += 1
+    rt.active_mutation_id += 1
     rt.busy = {"action": action, "key": key, "label": label}
+    return rt.active_mutation_id
 
 
 async def _run_mutation(
-    rt: Runtime, label: str, work: Callable[[], Any], *, action: str = "", key: str = ""
+    rt: Runtime,
+    label: str,
+    work: Callable[[], Any],
+    *,
+    action: str = "",
+    key: str = "",
+    mutation_id: int | None = None,
 ) -> None:
-    """Run one blocking Control call in a thread, reporting whatever it says.
-
-    Holds ``rt.lock`` for the whole operation and advertises it as ``busy`` in
-    ``/api/state``, so a second start cannot interleave with a switch that is
-    between its stop and its start — the window in which the card is empty and
-    every precheck would say "go ahead".
-
-    ``busy`` is cleared only AFTER the outcome has been published. Clearing it
-    first (in a ``finally`` before the publish) left a tick in which
-    ``/api/state`` said nothing was running while the notice stream was still
-    about to announce the result — two views of the same instant disagreeing,
-    which is the shape of every bug this rewrite exists to remove.
-    """
+    """Run one blocking Control call in a thread, reporting whatever it says."""
+    mut_id = mutation_id if mutation_id is not None else rt.active_mutation_id
     async with rt.lock:
+        rt.mutation_epoch += 1
         rt.busy = {"action": action or label, "key": key, "label": label}
-        rt.hub.publish(
-            "notice",
-            {"level": "info", "reason": "started", "message": f"{label}: running", "key": key or None},
-        )
         try:
-            result = await asyncio.to_thread(work)
-        except Exception as exc:  # noqa: BLE001 - a failed mutation is a notice
-            log.exception("%s failed", label)
-            rt.boot.finish(failed=True)
-            rt.hub.publish(
-                "notice",
-                {
-                    "level": "error",
-                    "reason": "exception",
-                    "message": f"{label}: {type(exc).__name__}: {exc}",
-                    "key": key or None,
-                },
-            )
-            return
-        else:
-            # Refresh liveness BEFORE announcing: a client acts on the notice at
-            # once, and the precheck and the gateway both judge it by this
-            # snapshot. Announced first, a start sent on "stopped" was refused
-            # 409 already_live by the unit just stopped, and a request sent on
-            # "ready" got 503 "still starting" (2026-10-18).
-            with contextlib.suppress(Exception):
-                await asyncio.to_thread(rt.routes.refresh)
-            _publish_result(rt.hub, label, result, boot=rt.boot)
+            if mut_id in rt.aborted_mutations:
+                rt.aborted_mutations.discard(mut_id)
+                unit_name = f"{rt.settings.unit_prefix}{key}" if key else ""
+                _publish_result(
+                    rt.hub,
+                    label,
+                    _control.StartResult(
+                        key=key,
+                        unit=unit_name,
+                        ready=False,
+                        elapsed_s=0.0,
+                        aborted=True,
+                        failure="aborted before launch",
+                    ),
+                    boot=rt.boot,
+                )
+            else:
+                rt.hub.publish(
+                    "notice",
+                    {"level": "info", "reason": "started", "message": f"{label}: running", "key": key or None},
+                )
+                try:
+                    result = await asyncio.to_thread(work)
+                except Exception as exc:  # noqa: BLE001 - a failed mutation is a notice
+                    log.exception("%s failed", label)
+                    rt.mutation_epoch += 1
+                    with contextlib.suppress(Exception):
+                        await asyncio.to_thread(rt.routes.refresh)
+                    rt.boot.finish(failed=True)
+                    rt.hub.publish(
+                        "notice",
+                        {
+                            "level": "error",
+                            "reason": "exception",
+                            "message": f"{label}: {type(exc).__name__}: {exc}",
+                            "key": key or None,
+                        },
+                    )
+                else:
+                    # Refresh liveness BEFORE announcing: a client acts on the
+                    # notice at once, and the precheck and the gateway both
+                    # judge it by this snapshot. Announced first, a start sent
+                    # on "stopped" was refused 409 already_live by the unit just
+                    # stopped, and a request sent on "ready" got 503 "still
+                    # starting" (2026-10-18).
+                    rt.mutation_epoch += 1
+                    with contextlib.suppress(Exception):
+                        await asyncio.to_thread(rt.routes.refresh)
+                    _publish_result(rt.hub, label, result, boot=rt.boot)
         finally:
-            # `else` runs before `finally`, and the except branch publishes
-            # before returning, so every exit path has announced its outcome by
-            # the time `busy` clears. That ordering is the whole fix.
+            # Every exit path (early abort, exception, or normal result) has
+            # announced its outcome before `busy` clears, and marks
+            # `completed_mutation_epoch` so GET /api/state refreshes on demand
+            # if called before the post-lock rebuild completes.
+            rt.aborted_mutations.discard(mut_id)
             rt.busy = None
+            rt.mutation_epoch += 1
+            rt.completed_mutation_epoch = rt.mutation_epoch
+    epoch_after = rt.mutation_epoch
     with contextlib.suppress(Exception):
         state = await build_state(rt)
-        rt.state = state
-        rt.hub.publish("state", state)
+        if epoch_after == rt.mutation_epoch:
+            _install_state(rt, state, epoch_after, always_publish=True)
+
+
+def _finish_boot_for_result(result: Any, boot: _legacy.BootTracker | None) -> None:
+    if boot is None:
+        return
+    if isinstance(result, _control.Refusal):
+        boot.finish(clear=True)
+    elif isinstance(result, _control.StartResult):
+        aborted = not result.ready and result.aborted
+        if aborted:
+            boot.finish(clear=True)
+        elif not result.ready:
+            boot.finish(failed=True)
+    elif isinstance(result, _control.StopResult):
+        boot.finish(clear=True)
+    elif isinstance(result, _control.SwitchResult):
+        _finish_boot_for_result(result.started, boot)
 
 
 def _publish_result(
     hub: Hub, label: str, result: Any, *, boot: _legacy.BootTracker | None = None
 ) -> None:
+    _finish_boot_for_result(result, boot)
     if isinstance(result, _control.Refusal):
-        if boot is not None:
-            boot.finish(clear=True)
         hub.publish(
             "notice",
             {
@@ -1390,11 +2083,6 @@ def _publish_result(
         return
     if isinstance(result, _control.StartResult):
         aborted = not result.ready and result.aborted
-        if boot is not None:
-            if aborted:
-                boot.finish(clear=True)
-            elif not result.ready:
-                boot.finish(failed=True)
         hub.publish(
             "notice",
             {
@@ -1412,8 +2100,6 @@ def _publish_result(
         )
         return
     if isinstance(result, _control.StopResult):
-        if boot is not None:
-            boot.finish(clear=True)
         hub.publish(
             "notice",
             {
@@ -1428,7 +2114,7 @@ def _publish_result(
         )
         return
     if isinstance(result, _control.SwitchResult):
-        _publish_result(hub, label, result.started, boot=boot)
+        _publish_result(hub, label, result.started, boot=None)
         return
     if isinstance(result, _control.Adoption):
         hub.publish(
@@ -1503,7 +2189,7 @@ def build_runtime(
         control=control,
         routes=routes,
         hub=Hub(),
-        client=client or httpx.AsyncClient(timeout=10.0),
+        client=client or httpx.AsyncClient(timeout=10.0, trust_env=False),
     )
 
 
@@ -1562,6 +2248,10 @@ class ModelSpecAdapter:
     #: out of memory under load. The page's Apply path passed util explicitly,
     #: which is why only the CLI verbs showed it.
     util: float | None = None
+    repo: str = ""
+    host_ram_gib: int | None = None
+    build_name: str = ""
+    kv_cache_bytes_per_token: int | None = None
 
     @classmethod
     def from_model(cls, model: _models.Model, registry: _models.Registry) -> ModelSpecAdapter:
@@ -1593,6 +2283,10 @@ class ModelSpecAdapter:
             venv_bin=_build_venv_bin(build),
             ctx_error=error,
             util=model.util,
+            repo=model.repo,
+            host_ram_gib=model.host_ram_gib,
+            build_name=model.build,
+            kv_cache_bytes_per_token=model.kv_cache_bytes_per_token,
         )
 
     def served_names(self) -> list[str]:
@@ -1688,6 +2382,7 @@ def create_app(
     automatically while hermetic unit tests stay subprocess-free.
     """
     rt = build_runtime(settings, registry=registry, control=control, client=client)
+    rt.reconcile_enabled = bool(reconcile)
     run_telemetry = reconcile if telemetry is None else telemetry
 
     @contextlib.asynccontextmanager
@@ -1729,9 +2424,14 @@ def create_app(
         try:
             yield
         finally:
-            # Subscribers first: a generator parked on queue.get() is what made
-            # every shutdown take TimeoutStopSec.
+            # Subscribers and blocking waits first: a generator parked on
+            # queue.get() or a worker parked in wait_ready() is what made
+            # shutdown take TimeoutStopSec.
             rt.hub.close()
+            shutdown_fn = getattr(rt.control, "shutdown", None)
+            if callable(shutdown_fn):
+                with contextlib.suppress(Exception):
+                    shutdown_fn()
             if sampler is not None:
                 with contextlib.suppress(Exception):
                     await sampler.stop()
@@ -1771,6 +2471,109 @@ def create_app(
 
 
 def _register_api(app: FastAPI, rt: Runtime) -> None:
+    @app.get("/auth/login")
+    async def auth_login_page(request: Request) -> Response:
+        if rt.settings.api_token is None or getattr(request.state, "authenticated", False):
+            return RedirectResponse("/", status_code=303)
+        return _render_login_html(request, status_code=200)
+
+    @app.get("/api/auth/session")
+    async def auth_session(request: Request) -> JSONResponse:
+        token_required = rt.settings.api_token is not None
+        authenticated = (not token_required) or bool(getattr(request.state, "authenticated", False))
+        return JSONResponse(
+            {
+                "auth_required": token_required,
+                "authenticated": authenticated,
+                "csrf_token": getattr(request.state, "csrf_token", None),
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.post("/api/auth/login")
+    async def auth_login(request: Request) -> Response:
+        ct = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+        is_json = ct == "application/json"
+        if rt.settings.api_token is None:
+            if is_json:
+                return JSONResponse(
+                    {"ok": True, "auth_required": False, "csrf_token": None},
+                    headers={"Cache-Control": "no-store"},
+                )
+            return RedirectResponse("/", status_code=303)
+
+        client_key = request.client.host if request.client is not None else "unknown"
+        if rt.sessions.is_rate_limited(client_key):
+            if is_json:
+                return JSONResponse(
+                    {"error": "rate_limited"},
+                    status_code=429,
+                    headers={"Retry-After": "60", "Cache-Control": "no-store"},
+                )
+            resp = _render_login_html(
+                request,
+                status_code=429,
+                error_message="Too many failed login attempts. Try again in 60 seconds.",
+            )
+            resp.headers["Retry-After"] = "60"
+            return resp
+
+        raw_body = await request.body()
+        if len(raw_body) > _LOGIN_MAX_BODY_BYTES:
+            return JSONResponse({"error": "payload_too_large"}, status_code=413)
+
+        submitted_token: str | None = None
+        if is_json:
+            try:
+                parsed = json.loads(raw_body or b"{}")
+            except ValueError:
+                return JSONResponse({"error": "invalid_json"}, status_code=400)
+            if isinstance(parsed, dict) and isinstance(parsed.get("token"), str):
+                submitted_token = parsed["token"]
+        else:
+            form = parse_qs(raw_body.decode("utf-8", errors="replace"), keep_blank_values=True)
+            csrf_cookie = request.cookies.get(_LOGIN_CSRF_COOKIE, "")
+            csrf_field = (form.get("csrf_token") or [""])[0]
+            if not csrf_cookie or not csrf_field or not hmac.compare_digest(csrf_cookie, csrf_field):
+                return JSONResponse({"error": "invalid_csrf"}, status_code=403)
+            submitted_token = (form.get("token") or [""])[0]
+
+        expected = rt.settings.api_token
+        candidate_bytes = (submitted_token or "").encode("utf-8")
+        if not submitted_token or not hmac.compare_digest(candidate_bytes, expected):
+            rt.sessions.record_failure(client_key)
+            if is_json:
+                return _unauthorized_response()
+            return _render_login_html(
+                request,
+                status_code=401,
+                error_message="Invalid API token.",
+                include_www_auth=True,
+            )
+
+        rt.sessions.clear_failures(client_key)
+        # Rotate cleanly: revoke any prior session cookie carried on re-login.
+        rt.sessions.revoke(_session_cookie_from(request))
+        raw_sid, sess = rt.sessions.create()
+        resp: Response
+        if is_json:
+            resp = JSONResponse(
+                {"ok": True, "csrf_token": sess.csrf_token},
+                headers={"Cache-Control": "no-store"},
+            )
+        else:
+            resp = RedirectResponse("/", status_code=303, headers={"Cache-Control": "no-store"})
+        _set_session_cookie(resp, request, raw_sid)
+        resp.delete_cookie(_LOGIN_CSRF_COOKIE, path="/", secure=_is_https_request(request))
+        return resp
+
+    @app.post("/api/auth/logout")
+    async def auth_logout(request: Request) -> JSONResponse:
+        rt.sessions.revoke(_session_cookie_from(request))
+        resp = JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
+        _clear_session_cookies(resp, request)
+        return resp
+
     @app.api_route("/api/health", methods=["GET", "HEAD"])
     async def health(request: Request) -> dict[str, Any]:
         """Deliberately the cheapest possible answer: no systemd, no GPU, no
@@ -1788,10 +2591,25 @@ def _register_api(app: FastAPI, rt: Runtime) -> None:
 
     @app.get("/api/state")
     async def state() -> dict[str, Any]:
-        if not rt.state:
-            rt.state = await build_state(rt)
-            rt.first_state.set()
-        return rt.state
+        fresh_fallback: dict[str, Any] | None = None
+        if not rt.state or rt.state_epoch < rt.completed_mutation_epoch:
+            async with rt._state_refresh_lock:
+                for _ in range(3):
+                    if rt.state and rt.state_epoch >= rt.completed_mutation_epoch:
+                        break
+                    epoch_before = rt.mutation_epoch
+                    fresh = await build_state(rt)
+                    fresh_fallback = fresh
+                    if _install_state(rt, fresh, epoch_before):
+                        break
+        doc = (
+            rt.state
+            if (rt.state and rt.state_epoch >= rt.completed_mutation_epoch)
+            else (fresh_fallback or rt.state)
+        )
+        if doc and doc.get("busy") != rt.busy:
+            return {**doc, "busy": rt.busy}
+        return doc
 
     @app.get("/api/models")
     async def api_models() -> dict[str, Any]:
@@ -1851,14 +2669,22 @@ def _register_api(app: FastAPI, rt: Runtime) -> None:
         refusal = _precheck(rt, key, "start")
         if refusal is not None:
             return refusal
-        _claim(rt, "start", key, f"start {key}")
+        mut_id = _claim(rt, "start", key, f"start {key}")
+
+        def _do_start() -> Any:
+            cb = _progress_publisher(rt.hub, key, rt.boot)
+            if _accepts_kwarg(rt.control.start, "argv_overrides"):
+                return rt.control.start(key, on_progress=cb, argv_overrides={})
+            return rt.control.start(key, on_progress=cb)
+
         asyncio.create_task(
             _run_mutation(
                 rt,
                 f"start {key}",
-                lambda: rt.control.start(key, on_progress=_progress_publisher(rt.hub, key, rt.boot)),
+                _do_start,
                 action="start",
                 key=key,
+                mutation_id=mut_id,
             )
         )
         return _accepted("start", key)
@@ -1868,9 +2694,16 @@ def _register_api(app: FastAPI, rt: Runtime) -> None:
         refusal = _precheck(rt, key, "stop")
         if refusal is not None:
             return refusal
-        _claim(rt, "stop", key, f"stop {key}")
+        mut_id = _claim(rt, "stop", key, f"stop {key}")
         asyncio.create_task(
-            _run_mutation(rt, f"stop {key}", lambda: rt.control.stop(key), action="stop", key=key)
+            _run_mutation(
+                rt,
+                f"stop {key}",
+                lambda: rt.control.stop(key),
+                action="stop",
+                key=key,
+                mutation_id=mut_id,
+            )
         )
         return _accepted("stop", key)
 
@@ -1893,14 +2726,22 @@ def _register_api(app: FastAPI, rt: Runtime) -> None:
         refusal = _precheck(rt, key, "switch")
         if refusal is not None:
             return refusal
-        _claim(rt, "switch", key, f"switch {key}")
+        mut_id = _claim(rt, "switch", key, f"switch {key}")
+
+        def _do_switch() -> Any:
+            cb = _progress_publisher(rt.hub, key, rt.boot)
+            if _accepts_kwarg(rt.control.switch, "argv_overrides"):
+                return rt.control.switch(key, on_progress=cb, argv_overrides={})
+            return rt.control.switch(key, on_progress=cb)
+
         asyncio.create_task(
             _run_mutation(
                 rt,
                 f"switch {key}",
-                lambda: rt.control.switch(key, on_progress=_progress_publisher(rt.hub, key, rt.boot)),
+                _do_switch,
                 action="switch",
                 key=key,
+                mutation_id=mut_id,
             )
         )
         return _accepted("switch", key)
@@ -1909,9 +2750,9 @@ def _register_api(app: FastAPI, rt: Runtime) -> None:
     async def adopt() -> JSONResponse:
         if rt.busy is not None:
             return _refusal(409, "busy", f"servedeck is already running {rt.busy['label']}", busy=rt.busy)
-        _claim(rt, "adopt", "", "adopt")
+        mut_id = _claim(rt, "adopt", "", "adopt")
         asyncio.create_task(
-            _run_mutation(rt, "adopt", lambda: rt.control.adopt(), action="adopt")
+            _run_mutation(rt, "adopt", lambda: rt.control.adopt(), action="adopt", mutation_id=mut_id)
         )
         return _accepted("adopt", "")
 
@@ -2003,11 +2844,16 @@ async def _event_stream(rt: Runtime, request: Request) -> AsyncIterator[bytes]:
     after everything interesting happened is not blank until the next change.
     Ends when the hub hands it the sentinel (shutdown) or the client goes away.
     """
+    if rt.hub.closed:
+        return
     sub = rt.hub.subscribe()
     try:
+        if rt.hub.closed:
+            return
         if rt.state:
-            yield _frame("state", rt.state)
-        for notice in rt.hub.notices[-50:]:
+            snap = {**rt.state, "busy": rt.busy} if rt.state.get("busy") != rt.busy else rt.state
+            yield _frame("state", snap)
+        for notice in rt.hub.recent_notices(50):
             # ``replay: true`` is not decoration. The page wants this backlog —
             # a page opened after a failure should still show the failure — but
             # a CLI watching for the end of the start IT just requested must
@@ -2016,7 +2862,7 @@ async def _event_stream(rt: Runtime, request: Request) -> AsyncIterator[bytes]:
             # previous boot's outcome as this one's.
             yield _frame("notice", {**notice["data"], "replay": True})
         while True:
-            if await request.is_disconnected():
+            if rt.hub.closed or await request.is_disconnected():
                 return
             try:
                 event = await asyncio.wait_for(sub.queue.get(), timeout=KEEPALIVE_S)
@@ -2030,13 +2876,26 @@ async def _event_stream(rt: Runtime, request: Request) -> AsyncIterator[bytes]:
         rt.hub.unsubscribe(sub)
 
 
+def _scrub_nonfinite(value: Any) -> Any:
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _scrub_nonfinite(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_scrub_nonfinite(v) for v in value]
+    if isinstance(value, tuple):
+        return [_scrub_nonfinite(v) for v in value]
+    return value
+
+
 def _frame(event_type: str, data: Any) -> bytes:
     if event_type == "notice" and isinstance(data, dict):
         # The v1 page reads `body` and `code`; the v2 shape is `message` and
         # `reason`. The frame carries both names; the stored notice keeps one.
         data = {**data, "body": data.get("body", data.get("message")),
                 "code": data.get("code", data.get("reason"))}
-    return f"event: {event_type}\ndata: {json.dumps(data, default=str)}\n\n".encode()
+    clean = _scrub_nonfinite(data)
+    return f"event: {event_type}\ndata: {json.dumps(clean, allow_nan=False, default=str)}\n\n".encode()
 
 
 def _register_page(app: FastAPI) -> None:

@@ -124,10 +124,16 @@ def test_calm_polls_grow_it_back_but_never_past_the_ceiling() -> None:
 
 
 def test_an_unreadable_engine_changes_nothing() -> None:
-    lim = batch.Limiter(5)
+    lim = batch.Limiter(5, calm_polls=2)
+    # Drop below the ceiling first so an unreadable poll would expose any
+    # mistaken "calm -> grow" drift instead of being masked by the ceiling.
+    lim.observe(batch.Load(waiting=0, preemptions=0))
+    lim.observe(batch.Load(waiting=0, preemptions=1))
+    assert lim.limit == 4
     lim.observe(None)
-    lim.observe(batch.Load())
-    assert lim.limit == 5
+    for _ in range(lim.calm_polls + 2):
+        lim.observe(batch.Load())
+    assert lim.limit == 4
 
 
 # --------------------------------------------------------------------------

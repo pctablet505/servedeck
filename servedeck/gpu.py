@@ -305,11 +305,9 @@ def used_by_pids() -> dict[int, int] | None:
 # everything else — including an unrecognized code — is not.
 # ---------------------------------------------------------------------------
 
-# Matches the ": NNN," that immediately follows "NVRM: Xid (PCI:...)" in a
-# real line, e.g. "NVRM: Xid (PCI:0000:01:00): 13, pid=237949, name=...".
-# Same regex shape as record-death.sh's own
-# `grep -oE ': [0-9]+,' | grep -oE '[0-9]+'` extraction.
-_XID_CODE_RE = re.compile(r":\s*(\d+),")
+# Anchored after "NVRM: Xid (...):" so syslog timestamps like "14:25:44," can
+# never be matched, and comma-less Xid lines ("...: 79") also parse cleanly.
+_XID_CODE_RE = re.compile(r"NVRM:\s*Xid\s*\([^)]+\):\s*(\d+)(?:,|\b)")
 
 
 def _classify_xid_code(code: int) -> tuple[str, bool, str]:

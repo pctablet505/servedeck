@@ -400,6 +400,7 @@ function ctxLabel(c) {
  * the ceiling came from.
  */
 function ctxTop(ceiling) {
+  if (ceiling < MIN_CTX) return Math.max(1, Math.floor(ceiling));
   const steps = Math.floor((ceiling - MIN_CTX) / CTX_STEP);
   return MIN_CTX + Math.max(0, steps) * CTX_STEP;
 }
@@ -445,7 +446,11 @@ function ctxRange(modelMax, fit, running) {
     ceiling = running;
     binding = running === modelMax ? "model" : "running";
   }
-  if (binding === "kv") return {min: MIN_CTX, max: ctxTop(ceiling), ceiling: ceiling, binding: binding};
+  if (binding === "kv") {
+    const top = ctxTop(ceiling);
+    const low = Math.min(MIN_CTX, top);
+    return {min: low, max: top, ceiling: ceiling, binding: binding};
+  }
   if (ceiling <= MIN_CTX) return {min: ceiling, max: ceiling, ceiling: ceiling, binding: binding};
   const min = ceiling - Math.floor((ceiling - MIN_CTX) / CTX_STEP) * CTX_STEP;
   return {min: min, max: ceiling, ceiling: ceiling, binding: binding};
@@ -602,6 +607,63 @@ let liveFacts = {};      // the RUNNING engine's own numbers, from /api/state
 let liveSizing = {};     // request-size window + parallelism recommendation
 let lastState = null;    // last /api/state payload, so telemetry can repaint
 let userPicked = false;  // once the user picks a model, stop auto-selecting
+let csrfToken = null;    // CSRF header for HttpOnly session-cookie mutations
+let abortPending = false;
+let lastServingModelKey = null;
+
+function handleUnauthorized(status) {
+  if (status === 401 && typeof location !== "undefined" && typeof location.assign === "function") {
+    location.assign("/auth/login");
+    return true;
+  }
+  return false;
+}
+
+function postHeaders() {
+  const h = { "Content-Type": "application/json" };
+  if (csrfToken) h["X-Servedeck-CSRF"] = csrfToken;
+  return h;
+}
+
+function isSelectedMainServing() {
+  const m = MODELS[sel];
+  return !!(m && m.serving && (m.slot || "main") === "main");
+}
+
+function applyModelDefaults(m) {
+  if (!m) return;
+  const isMainServing = !!(m.serving && (m.slot || "main") === "main");
+  if (isMainServing && liveFacts && liveFacts.util_effective) {
+    util = liveFacts.util_effective;
+  } else if (typeof m.util_pinned === "number" && isFinite(m.util_pinned)) {
+    util = m.util_pinned;
+  } else {
+    util = (m.slot || "main") === "resident" ? 0.10 : 0.95;
+  }
+  const uEl = $("util");
+  if (uEl) uEl.value = String(Math.round(util * 100));
+  set("utilV", util.toFixed(2));
+
+  if (isMainServing && liveSizing && liveSizing.max_num_seqs) {
+    agents = liveSizing.max_num_seqs;
+  } else if (typeof m.seqs_pinned === "number" && m.seqs_pinned > 0) {
+    agents = m.seqs_pinned;
+  } else {
+    agents = 1;
+  }
+  const aEl = $("agents");
+  if (aEl) aEl.value = String(agents);
+
+  if (isMainServing && liveFacts && liveFacts.util_effective) {
+    offloadGib = typeof liveFacts.kv_offload_gib === "number" ? liveFacts.kv_offload_gib : 0;
+  } else if (typeof m.offload_pinned === "number") {
+    offloadGib = m.offload_pinned;
+  } else {
+    offloadGib = null;
+  }
+  const oEl = $("offload");
+  if (oEl) oEl.value = String(offloadGib != null ? offloadGib : 0);
+}
 
 /* ------------------------------------------------------------- logging -- */
 function log(msg, cls) {
@@ -729,12 +791,14 @@ function paintTargetBanner() {
       revBtn.style.display = servingModel ? "inline-block" : "none";
       revBtn.textContent = servingModel ? `← Return to active (${servingModel.name})` : "";
       revBtn.onclick = () => {
-        const sIdx = MODELS.findIndex((mod) => mod.serving);
+        const sIdx = MODELS.findIndex((mod) => mod.serving && (mod.slot || "main") === "main");
         if (sIdx >= 0) {
           sel = sIdx;
           userPicked = false;
           ctxSource = "default";
           lastEstimate = null;
+          if (typeof applyModelDefaults === "function") applyModelDefaults(MODELS[sIdx]);
+          if (typeof syncRunCtx === "function") syncRunCtx(lastState);
           renderModels();
           renderCtx(null);
           estimate();
@@ -756,6 +820,8 @@ function renderCardTags(m, isSelected) {
   const isServing = !!m.serving;
   const tags = [];
   tags.push(`<span class="tag">${escHtml(m.quant || "—")}</span>`);
+  if ((m.slot || "main") === "resident") tags.push('<span class="tag slot">resident</span>');
+  if (m.is_pooling) tags.push('<span class="tag pool">pooling</span>');
   if (isServing) tags.push('<span class="tag live">serving</span>');
   else if (isSelected) tags.push('<span class="tag staged">staged</span>');
   if (!m.servable) tags.push('<span class="tag est">unservable</span>');
@@ -828,11 +894,11 @@ function renderModels() {
       b.onclick = () => {
         sel = i;
         userPicked = true;
-        // A different model is a new context decision: its own default, or
-        // the running server's value if this is the model it serves. The last
-        // estimate described the previous model, so it bounds nothing now.
+        // A different model is a new configuration decision: reset controls to
+        // this model's own defaults (or live main settings if it is serving).
         ctxSource = "default";
         lastEstimate = null;
+        applyModelDefaults(m);
         syncRunCtx(lastState);
         renderModels();
         renderCtx(null);   // a different model has a different ceiling
@@ -882,6 +948,8 @@ function updateRailSelection() {
 
 /* ----------------------------------------------- capacity (server-side) -- */
 let estTimer = null;
+let estSeq = 0;
+let estAbort = null;
 function estimate() {
   clearTimeout(estTimer);
   estTimer = setTimeout(doEstimate, 120);
@@ -890,25 +958,36 @@ function estimate() {
 async function doEstimate() {
   const m = MODELS[sel];
   if (!m) return;
+  const seq = ++estSeq;
+  if (estAbort && typeof estAbort.abort === "function") estAbort.abort();
+  estAbort = typeof AbortController !== "undefined" ? new AbortController() : null;
   const uv = $("utilV");
   if (uv) uv.textContent = util.toFixed(2);
+  let r, d;
   try {
-    const r = await fetch("/api/capacity/estimate", {
+    const opts = {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      credentials: "same-origin",
+      headers: postHeaders(),
       body: JSON.stringify({ key: m.key, repo_id: m.repo_id, backend: m.backend, util, ctx, max_num_seqs: agents,
                              kv_offload_gib: offloadGib }),
-    });
-    var d = await r.json();
+    };
+    if (estAbort) opts.signal = estAbort.signal;
+    r = await fetch("/api/capacity/estimate", opts);
+    if (handleUnauthorized(r.status)) return;
+    d = await r.json().catch(() => ({}));
   } catch (e) {
+    if (e && e.name === "AbortError") return;
+    if (seq !== estSeq) return;
     // Only fetch/parse failures belong here. Rendering used to be inside this
     // try, so a TypeError in the view was reported as a network failure and
     // sent people looking at a backend that was fine.
     showFindings([{ level: "block", title: "Backend unreachable", detail: String(e) }]);
     return;
   }
-  if (d.error) {
-    showFindings([{ level: "block", title: "Estimate failed", detail: d.error }]);
+  if (seq !== estSeq) return;
+  if (!r.ok || d.error) {
+    showFindings([{ level: "block", title: "Estimate failed", detail: d.error || `HTTP ${r.status}` }]);
     return;
   }
   lastEstimate = d;
@@ -1011,7 +1090,7 @@ function paintEstimate(d) {
   // engine's own resolved KV size is the answer — read off
   // vllm:cache_config_info, not computed here. Otherwise this is the
   // per-architecture calculator's estimate and says so.
-  const servingNow = MODELS[sel] && MODELS[sel].serving;
+  const servingNow = isSelectedMainServing();
   const liveCtx = liveFacts.ctx;
   const measured = servingNow && liveFacts.kv_tokens &&
                    (!liveCtx || liveCtx === ctx) ? liveFacts.kv_tokens : null;
@@ -1085,6 +1164,10 @@ function paintEstimate(d) {
     offloadGib = d.offload_gib;
     const o = $("offload");
     if (o) o.value = String(offloadGib);
+  }
+  const offEl = $("offload");
+  if (offEl && typeof d.offload_max_gib === "number" && isFinite(d.offload_max_gib)) {
+    offEl.max = String(Math.max(0, d.offload_max_gib));
   }
   const free = typeof d.offload_max_gib === "number" ? ` · up to ${fmt(d.offload_max_gib)} GiB free` : "";
   set("offloadNote", (typeof d.offload_gib === "number" && d.offload_gib > 0)
@@ -1742,10 +1825,23 @@ function paintServingMeta() {
   // that is running, and which showed a stale figure for a server started at
   // a different length.
   const liveCtx = up.max_model_len || (s.supervisor || {}).max_model_len || ctx;
-  // The whole URL, not `:8002`. This is the string a user pastes into a
-  // client, and a bare port is not pasteable — they had to reconstruct the
-  // scheme and host by hand every time.
-  const base = up.port ? `http://localhost:${up.port}` : "—";
+  // Upstream vLLM engines bind plaintext HTTP on loopback only. Show the
+  // loopback engine URL when browsing locally over HTTP, and the reachable
+  // gateway URL (`${location.origin}/v1`) when browsing over TLS or from a
+  // remote hostname so we never display an unreachable remote engine port.
+  const host = (typeof location !== "undefined" && location.hostname) || "localhost";
+  const proto = (typeof location !== "undefined" && location.protocol) || "http:";
+  const isLocalHttp = proto === "http:" && (host === "localhost" || host === "127.0.0.1");
+  const localBase = up.port
+    ? (host === "127.0.0.1" ? `http://127.0.0.1:${up.port}` : `http://localhost:${up.port}`)
+    : "—";
+  const base = !up.port
+    ? "—"
+    : (isLocalHttp
+        ? localBase
+        : (typeof location !== "undefined" && location.origin
+            ? `${location.origin}/v1`
+            : localBase));
   // One segment per figure, each an element of its own, each LABEL FIRST.
   //
   // Two defects fixed here. (1) The whole line was one text node, so it
@@ -1989,13 +2085,28 @@ function dirtyBits(facts, sizing, want, pinned) {
 function paintDirty(upIsUp, runCtx) {
   const d = $("dirty");
   if (!d) return;
-  if (!upIsUp) { d.classList.remove("on"); d.textContent = "unsaved changes"; return; }
+  const m = MODELS[sel] || {};
+  const selIsMainServing = isSelectedMainServing();
+  if (!upIsUp || !selIsMainServing) {
+    if (!m.serving) {
+      d.classList.remove("on");
+      d.textContent = "unsaved changes";
+      return;
+    }
+    const diffRes = dirtyBits(
+      {}, {},
+      { util: util, ctx: ctx, agents: agents, offload: offloadGib },
+      { util: m.util_pinned, seqs: m.seqs_pinned, offload: m.offload_pinned },
+    );
+    d.classList.toggle("on", diffRes.length > 0);
+    d.textContent = diffRes.length ? `unsaved: ${diffRes.join(", ")}` : "unsaved changes";
+    return;
+  }
   // The context the server RUNS is its own --max-model-len. liveFacts.ctx is
   // read off a boot log, which a hand-launched server does not have, and then
   // a changed context was never marked unsaved at all.
   const facts = Object.assign({}, liveFacts || {});
   if (runCtx) facts.ctx = runCtx;
-  const m = MODELS[sel] || {};
   const diff = dirtyBits(
     facts, liveSizing || {},
     { util: util, ctx: ctx, agents: agents, offload: offloadGib },
@@ -2034,7 +2145,7 @@ function runCtxOf(s, selServing, prevSig) {
 function syncRunCtx(s) {
   const sv = (s && s.supervisor) || {};
   const up = (s && s.upstream) || {};
-  const rc = runCtxOf(s, !!(MODELS[sel] && MODELS[sel].serving), lastRunSig);
+  const rc = runCtxOf(s, isSelectedMainServing(), lastRunSig);
   if (rc.fresh && ctxSource === "operator") ctxSource = "default";
   lastRunSig = rc.sig;
   if (up.up) ctxRun = rc.run;
@@ -2109,6 +2220,11 @@ function paintState(s) {
     }
   }
   const sv = s.supervisor || {};
+  const curMainKey = up.up ? (sv.key || up.model_id || null) : null;
+  if (curMainKey !== lastServingModelKey) {
+    hist = [];
+    lastServingModelKey = curMainKey;
+  }
   const phase = busyPhase(sv);
   const pill = $("pill"), pillTxt = $("pillTxt");
   if (pill && pillTxt) {
@@ -2227,6 +2343,7 @@ function paintState(s) {
       sel = servingIdx;
       ctxSource = "default";
       lastEstimate = null;   // it described the previously selected model
+      applyModelDefaults(MODELS[sel]);
       renderCtx(null);
       estimate();
     }
@@ -2235,11 +2352,12 @@ function paintState(s) {
 
   const isStarting = sv.actual_state === "STARTING" || sv.actual_state === "PREFLIGHT";
   const isStopping = sv.actual_state === "STOPPING" || sv.actual_state === "DRAINING";
+  if (!isStarting && !isStopping) abortPending = false;
   const selServing = !!(MODELS[sel] && MODELS[sel].serving);
   if (stopBtn) {
     if (isStarting) {
-      stopBtn.disabled = !controlEnabled;
-      stopBtn.textContent = "Force stop boot";
+      stopBtn.disabled = !controlEnabled || abortPending;
+      stopBtn.textContent = abortPending ? "Cancelling…" : "Force stop boot";
       stopBtn.className = "btn danger";
       stopBtn.title = "Cancel in-progress boot immediately";
     } else if (isStopping) {
@@ -2271,9 +2389,11 @@ function paintState(s) {
 async function post(path, body) {
   const r = await fetch(path, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    credentials: "same-origin",
+    headers: postHeaders(),
     body: JSON.stringify(body || {}),
   });
+  if (handleUnauthorized(r.status)) throw new Error("authentication required");
   const d = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
   return d;
@@ -2307,9 +2427,10 @@ function wireControls() {
           danger: true,
         });
         if (!ok) return;
+        abortPending = true;
         stop.disabled = true;
         try { await post("/api/server/abort"); log("boot cancellation requested", "w"); }
-        catch (e) { log("abort failed: " + e.message, "e"); stop.disabled = false; }
+        catch (e) { abortPending = false; log("abort failed: " + e.message, "e"); stop.disabled = false; }
         return;
       }
       // Stopping frees the GPU and kills in-flight requests. Confirm, and say
@@ -2342,6 +2463,11 @@ function wireControls() {
       if (!m) return;
       if (lastEstimate && lastEstimate.can_apply === false) {
         log("refused: this configuration cannot start — see the blocker above", "e");
+        const panel = $("logPanel");
+        if (panel && panel.classList.contains("folded")) {
+          const f = $("logFold");
+          if (f) f.click();
+        }
         return;
       }
       const unknown = lastEstimate && lastEstimate.confidence === "unknown";
@@ -2431,7 +2557,12 @@ async function init() {
   const u = $("util");
   if (u) {
     u.value = String(Math.round(util * 100));
-    u.oninput = (e) => { userPicked = true; util = +e.target.value / 100; estimate(); };
+    u.oninput = (e) => {
+      userPicked = true;
+      util = +e.target.value / 100;
+      set("utilV", util.toFixed(2));
+      estimate();
+    };
   }
 
   const cx = $("ctx");
@@ -2458,8 +2589,15 @@ async function init() {
   const cxNum = $("ctxNum");
   if (cxNum) {
     const commitCtxNum = (snapInput) => {
+      if (cxNum.value === "" || cxNum.value == null) {
+        if (snapInput) cxNum.value = String(ctx);
+        return;
+      }
       const n = Math.round(+cxNum.value);
-      if (!isFinite(n) || n <= 0) return;
+      if (!isFinite(n) || n <= 0) {
+        if (snapInput) cxNum.value = String(ctx);
+        return;
+      }
       const cxSlider = $("ctx");
       const minVal = +cxNum.min || (cxSlider && +cxSlider.min) || MIN_CTX;
       const maxVal = +cxNum.max || (cxSlider && +cxSlider.max) || DEFAULT_MAX_CTX;
@@ -2505,13 +2643,34 @@ async function init() {
     if (typeof document !== "undefined" && document.addEventListener) {
       document.addEventListener("keydown", (e) => {
         if (e.key === "/" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          const dlg = $("confirmDialog");
+          if (dlg && dlg.open) return;
           const tag = (e.target && e.target.tagName || "").toUpperCase();
-          if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+          if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (e.target && e.target.isContentEditable)) return;
           e.preventDefault();
           ms.focus();
         }
       });
     }
+  }
+
+  const mlistEl = $("mlist");
+  if (mlistEl && typeof mlistEl.addEventListener === "function") {
+    mlistEl.addEventListener("keydown", (e) => {
+      if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
+      const items = Array.from(mlistEl.querySelectorAll ? mlistEl.querySelectorAll('[role="option"]') : []);
+      if (!items.length) return;
+      const cur = items.indexOf(e.target);
+      let next = cur;
+      if (e.key === "ArrowDown") next = cur < 0 ? 0 : Math.min(items.length - 1, cur + 1);
+      else if (e.key === "ArrowUp") next = cur <= 0 ? 0 : cur - 1;
+      else if (e.key === "Home") next = 0;
+      else if (e.key === "End") next = items.length - 1;
+      if (items[next] && typeof items[next].focus === "function") {
+        e.preventDefault();
+        items[next].focus();
+      }
+    });
   }
 
   const ag = $("agents");
@@ -2522,33 +2681,31 @@ async function init() {
       // max_num_seqs: NaN to the backend.
       const n = Math.round(+e.target.value);
       agents = isFinite(n) ? Math.min(64, Math.max(1, n)) : 1;
-      // Echo the clamped value back into the box. Typing 99 left the box
-      // reading 99 while `agents` -- the number POSTed as max_num_seqs -- held
-      // 64, so the control displayed a value the page was not using. An empty
-      // box is left alone: that is someone mid-edit, not an out-of-range
-      // entry, and the request falls back to 1 without rewriting their text.
       if (e.target.value !== "" && e.target.value !== String(agents)) {
         e.target.value = String(agents);
       }
       userPicked = true;
       estimate();
     };
+    ag.onchange = (e) => {
+      if (e.target.value === "") e.target.value = String(agents);
+    };
   }
 
-  // The recommendation is computed from measured request sizes and lives in
-  // the live panel; this writes it into the field it constrains. It is a
-  // suggestion the operator confirms by clicking, never an automatic write:
-  // paintState deliberately does not move `agents` on its own.
   const off = $("offload");
   if (off) {
     off.oninput = (e) => {
+      const cap = off.max !== "" && isFinite(Number(off.max)) ? Math.max(0, Number(off.max)) : 160;
       const n = Math.round(+e.target.value);
-      offloadGib = isFinite(n) ? Math.min(160, Math.max(0, n)) : 0;
+      offloadGib = isFinite(n) ? Math.min(cap, Math.max(0, n)) : 0;
       if (e.target.value !== "" && e.target.value !== String(offloadGib)) {
         e.target.value = String(offloadGib);
       }
       userPicked = true;
       estimate();
+    };
+    off.onchange = (e) => {
+      if (e.target.value === "") e.target.value = String(offloadGib != null ? offloadGib : 0);
     };
   }
   const useRec = $("useRec");
@@ -2566,12 +2723,29 @@ async function init() {
   }
 
   try {
-    const r = await fetch("/api/models");
+    const sr = await fetch("/api/auth/session", { credentials: "same-origin" });
+    if (sr.ok) {
+      const sd = await sr.json().catch(() => ({}));
+      if (sd && sd.auth_required && sd.authenticated === false) {
+        handleUnauthorized(401);
+        return;
+      }
+      csrfToken = (sd && sd.csrf_token) || null;
+    }
+  } catch (_) {
+    /* session probe failed; subsequent API requests will report connectivity */
+  }
+
+  try {
+    const r = await fetch("/api/models", { credentials: "same-origin" });
+    if (handleUnauthorized(r.status)) return;
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
     const d = await r.json();
     MODELS = d.models || [];
     paintDisk(d.disk);
     const i = MODELS.findIndex((m) => m.servable);
     sel = i >= 0 ? i : 0;
+    applyModelDefaults(MODELS[sel]);
     renderModels();
     // Only now is the selected model's own ceiling known — the range drawn at
     // init() was the DEFAULT_MAX_CTX fallback.
@@ -2703,7 +2877,9 @@ function paintDisk(d) {
 
 async function refreshDisk() {
   try {
-    paintDisk(await (await fetch("/api/disk")).json());
+    const r = await fetch("/api/disk", { credentials: "same-origin" });
+    if (handleUnauthorized(r.status) || !r.ok) return;
+    paintDisk(await r.json());
   } catch (_) {
     /* the panel keeps its last real figure rather than inventing one */
   }

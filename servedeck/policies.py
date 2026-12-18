@@ -285,16 +285,18 @@ def _approx_prompt_tokens(body: Mapping[str, Any]) -> int:
     must not be counted as if it were) and the responses API's ``input``.
     """
     total = 0
-    for m in body.get("messages") or []:
-        if not isinstance(m, dict):
-            continue
-        c = m.get("content")
-        if isinstance(c, str):
-            total += len(c) // 4
-        elif isinstance(c, list):
-            for part in c:
-                if isinstance(part, dict) and isinstance(part.get("text"), str):
-                    total += len(part["text"]) // 4
+    messages = body.get("messages")
+    if isinstance(messages, list):
+        for m in messages:
+            if not isinstance(m, dict):
+                continue
+            c = m.get("content")
+            if isinstance(c, str):
+                total += len(c) // 4
+            elif isinstance(c, list):
+                for part in c:
+                    if isinstance(part, dict) and isinstance(part.get("text"), str):
+                        total += len(part["text"]) // 4
     inp = body.get("input")
     if isinstance(inp, str):
         total += len(inp) // 4

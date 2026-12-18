@@ -1888,6 +1888,9 @@ class _SoloRegistry:
     def __init__(self, spec: _SoloLfm2Spec) -> None:
         self._spec = spec
 
+    def keys(self) -> list[str]:
+        return [self._spec.key]
+
     def get(self, key: str) -> _SoloLfm2Spec:
         if key != self._spec.key:
             raise KeyError(key)

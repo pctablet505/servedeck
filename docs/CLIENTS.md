@@ -13,7 +13,7 @@ model named `main`. Nothing else is a supported wiring.
 | | |
 |---|---|
 | base URL | `http://127.0.0.1:8010/v1` (VS Code's file is written with `localhost:8010`; two deliberate constants in `wire.py:54-59` so an edit cannot make them agree by accident) |
-| API key | none is checked — no model unit carries `--api-key` and the gateway has no auth. Send any non-empty string for clients that insist; `wire` writes `local-no-auth` for Kimi |
+| API key | unchecked on loopback when `SERVEDECK_API_TOKEN_FILE` is unset (`wire` writes `local-no-auth` for Kimi). When `SERVEDECK_API_TOKEN_FILE` is configured (required on non-loopback binds), every `/v1/*`, `/tokenize`, `/detokenize`, `/rerank`, `/score` and `/metrics` call must carry `Authorization: Bearer <token>`, and `wire` configures Codex (`env_key = "SERVEDECK_API_TOKEN"`) and Kimi (`${SERVEDECK_API_TOKEN}`) to read the token from the environment rather than writing secrets to disk |
 | model names | `GET /v1/models`, which lists every name each **ready** model answers to, with `root` = the id vLLM was started with and `max_model_len` = its context |
 | `main` / `local` | the gateway aliases for whatever holds the exclusive main slot (`routes.py:127`). Client configs name these, so `servedeck switch` does not strand every client |
 | reasoning | arrives as **both** `reasoning` and `reasoning_content`, same value, in the JSON body and in every SSE delta (verified live 2026-09-18: 73 characters in each, identical) |
@@ -228,18 +228,19 @@ touches it; `models.toml` validation rejects 8000 and 8010 as model ports outrig
 
 What the gateway does not speak today: **`/v1/embeddings` from a chat model** — the request is
 forwarded and the engine 404s `{"detail":"Not Found"}`, because a generation model registers no
-embeddings route (verified live 2026-09-18). The one model here that serves embeddings is the
-knowledge base's `Qwen3-Embedding-8B` (a pooling model on :8021, started on demand), which no
-client config lists; the hub calls its port directly, and a request through the gateway that
-names it was not checked live. **`/v1/messages`
+embeddings route (verified live 2026-09-18). The pooling models in `models.toml` are the
+knowledge base's `Qwen3-Embedding-8B` (`kb-emb-qwen3-8b`, on :8021) and `Qwen3-Reranker-4B`
+(`kb-rr-qwen3-4b`, on :8029), started on demand and excluded from chat client configs by
+`servedeck wire`; the gateway forwards `/v1/embeddings`, `/v1/rerank`, `/rerank`, `/v1/score`,
+and `/score` to whichever pooling model matches the requested `model`. **`/v1/messages`
 exists but is undocumented and unverified** — the engine registers it (with
 `/v1/messages/count_tokens`) and the catch-all forwards it, but no client here uses it, no
 policy is written for its shape, and a GET returns 405 from upstream. **No Ollama surface**,
 and `/api/*` is servedeck's own control plane so it cannot host one; a tool that speaks only
-Ollama has to be reconfigured or wrapped. Browser-based tools can GET anything and POST
-`/v1/*` cross-origin, but a cross-origin write to `/api/*` is refused with 403
-(`app.py:_same_origin_only`): the control API is writable only from its own page or a
-terminal.
+Ollama has to be reconfigured or wrapped. Browser-based tools are gated by `_security_guard`
+(`Host` allowlist + Bearer/session auth when `SERVEDECK_API_TOKEN_FILE` is configured) and
+`_same_origin_only` (`Origin` + `Sec-Fetch-Site` on `/api/*` and state-changing writes): the
+control API is writable only from its own page or a local terminal.
 
 ```bash
 servedeck wire            # dry-run: the exact diff --apply would write

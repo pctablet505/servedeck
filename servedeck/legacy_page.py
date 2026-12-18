@@ -33,6 +33,7 @@ from fastapi.responses import JSONResponse
 from servedeck import capacity, discovery, disksize, kvcalc, parallelism, reqstats
 from servedeck import control as _control
 from servedeck import gpu as _gpu
+from servedeck import metrics as _metrics
 from servedeck import models as _models
 from servedeck import units as _units
 
@@ -63,11 +64,16 @@ FAILED = "FAILED"
 
 
 def argv_flag(argv: Sequence[str], flag: str) -> str | None:
-    """Space-separated form only, which is how vLLM's launchers spell flags."""
+    """Last value assigned to ``flag`` in ``argv``, accepting both ``--flag val``
+    and ``--flag=val`` forms."""
+    prefix = flag + "="
+    value: str | None = None
     for i, a in enumerate(argv):
         if a == flag and i + 1 < len(argv):
-            return argv[i + 1]
-    return None
+            value = argv[i + 1]
+        elif a.startswith(prefix):
+            value = a[len(prefix) :]
+    return value
 
 
 def int_flag(argv: Sequence[str], flag: str) -> int | None:
@@ -456,12 +462,22 @@ def model_rows(
             ctx = 0
         g = lambda name, default=None: getattr(e, name, default) if e is not None else default  # noqa: E731
         servable = bool(e is not None and g("servable", False))
+        util_pinned = getattr(model, "util", None)
+        if (
+            util_pinned is None
+            and model.slot == "resident"
+            and model.vram_mib
+            and registry.gpu.total_mib > 0
+        ):
+            util_pinned = _control.floor2(model.vram_mib / registry.gpu.total_mib)
         rows.append(
             {
                 "key": key,
                 "repo_id": model.repo,
                 "name": model.id,
                 "slot": model.slot,
+                "vram_mib": model.vram_mib,
+                "is_pooling": bool(getattr(model, "is_pooling", False)),
                 "backend": model.build,
                 "servable": servable,
                 "unservable_reason": (
@@ -480,21 +496,8 @@ def model_rows(
                 ),
                 "serving": bool(live_keys.get(key)),
                 # The utilisation this model is proven at (models.toml `util`),
-                # so the allocator starts from it instead of a page-wide 0.95
-                # when nothing is running. None means "derive it".
-                "util_pinned": getattr(model, "util", None),
-                # The same treatment for the other two launch settings the
-                # Configure panel sends. It sends ALL of them on Apply, and
-                # only `util` had a registry value to fall back on -- so with
-                # nothing running (the normal case when configuring a launch)
-                # the agent count sat at the page's hardcoded 1 and shipped as
-                # an explicit `--max-num-seqs 1`, overriding the registry's 16
-                # for an operator who had only touched the utilisation slider.
-                # It then stuck: start() records a ready launch into
-                # desired.json, so every later start, reconcile and recovery
-                # replayed the 1. Seen 2026-09-20: eight agents assigned, one
-                # running, five of the seven waiting held back for
-                # reason="deferred" -- the scheduler's cap, not the KV pool.
+                # or derived from `vram_mib / total_mib` for residents.
+                "util_pinned": util_pinned,
                 "seqs_pinned": _registry_flag_int(model, "--max-num-seqs"),
                 "offload_pinned": _registry_flag_float(model, "--kv-offloading-size"),
             }
@@ -536,8 +539,19 @@ def _registry_flag_float(model: Any, flag: str) -> float | None:
 def disk_payload(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     hub = discovery.default_hub_dir()
     fs = disksize.filesystem_usage(hub if hub.exists() else Path("/"))
-    hub_bytes = sum(int(r.get("disk_bytes") or 0) for r in rows)
-    hub_local = sum(int(r.get("disk_local_bytes") or 0) for r in rows)
+    # Deduplicate by repo_id so shared-checkpoint profiles (e.g. flashnext and
+    # flashnext-batch pointing at the same repo) do not double-count cache size.
+    seen_repos: set[str] = set()
+    hub_bytes = 0
+    hub_local = 0
+    for r in rows:
+        dedup_key = str(r.get("repo_id") or r.get("key") or "")
+        if dedup_key:
+            if dedup_key in seen_repos:
+                continue
+            seen_repos.add(dedup_key)
+        hub_bytes += int(r.get("disk_bytes") or 0)
+        hub_local += int(r.get("disk_local_bytes") or 0)
     return {
         "path": fs.path,
         "total_bytes": fs.total_bytes,
@@ -565,14 +579,45 @@ def cache_flags(model: _models.Model | None) -> tuple[str | None, str | None]:
     flags = list(model.flags)
     kv = argv_flag(flags, "--kv-cache-dtype")
     ssm = argv_flag(flags, "--mamba-ssm-cache-dtype")
-    return (None if kv in (None, "auto") else kv), ssm
+    return (None if kv in (None, "auto") else kv), (None if ssm in (None, "auto") else ssm)
+
+
+def _default_overhead_gib(model: _models.Model | None, weights_gib: float | None) -> float:
+    """Unmeasured overhead default. The 4.7 GiB constant is calibrated for
+    80+ GiB main models with MTP-3 + large CUDA graphs; small/resident models
+    (< 10 GiB weights) use a proportionally scaled default so their 4-12 GiB
+    budget isn't swallowed before KV accounting."""
+    if (model is not None and model.slot == "resident") or (
+        weights_gib is not None and weights_gib < 10.0
+    ):
+        return min(capacity.OVERHEAD_GIB_DEFAULT, max(0.5, round((weights_gib or 1.0) * 0.15, 2)))
+    return capacity.OVERHEAD_GIB_DEFAULT
 
 
 def _model_inputs(
-    repo_id: str, util: float, ctx: int, entry: Any, kv_dtype: str | None, ssm_dtype: str | None
+    repo_id: str,
+    util: float,
+    ctx: int,
+    entry: Any,
+    kv_dtype: str | None,
+    ssm_dtype: str | None,
+    *,
+    model: _models.Model | None = None,
+    entries: Sequence[Any] | None = None,
 ) -> tuple[Any, capacity.ModelInputs]:
     ri = discovery.resolve_inputs(
-        repo_id, util, ctx, kv_cache_dtype=kv_dtype, mamba_ssm_dtype=ssm_dtype
+        repo_id,
+        util,
+        ctx,
+        kv_cache_dtype=kv_dtype,
+        mamba_ssm_dtype=ssm_dtype,
+        model_key=(model.key if model is not None else None),
+        discovered=(list(entries) if entries is not None else None),
+    )
+    overhead = (
+        ri.overhead_gib
+        if ri.overhead_gib is not None
+        else _default_overhead_gib(model, ri.weights_gib)
     )
     mi = capacity.ModelInputs(
         repo_id=repo_id,
@@ -581,7 +626,7 @@ def _model_inputs(
         weights_gib=ri.weights_gib,
         weights_source=ri.weights_source,
         kv_kib_per_token=ri.kv_kib_per_token,
-        overhead_gib=ri.overhead_gib or capacity.OVERHEAD_GIB_DEFAULT,
+        overhead_gib=overhead,
         trust=ri.trust,
         servable=entry.servable if entry else True,
         unservable_reason=(entry.reason if entry else None),
@@ -593,12 +638,29 @@ def _model_inputs(
 
 
 def _native_ctx_fit(
-    repo_id: str, util: float, entry: Any, kv_dtype: str | None, ssm_dtype: str | None,
-    *, native: int, known: dict[int, tuple[Any, capacity.CapacityResult]],
+    repo_id: str,
+    util: float,
+    entry: Any,
+    kv_dtype: str | None,
+    ssm_dtype: str | None,
+    *,
+    native: int,
+    known: dict[int, tuple[Any, capacity.CapacityResult]],
+    model: _models.Model | None = None,
+    entries: Sequence[Any] | None = None,
 ) -> tuple[int, str | None]:
     def at(length: int) -> tuple[Any, capacity.CapacityResult]:
         if length not in known:
-            ri, mi = _model_inputs(repo_id, util, length, entry, kv_dtype, ssm_dtype)
+            ri, mi = _model_inputs(
+                repo_id,
+                util,
+                length,
+                entry,
+                kv_dtype,
+                ssm_dtype,
+                model=model,
+                entries=entries,
+            )
             known[length] = (ri, capacity.compute(mi, util=util, ctx=length, max_num_seqs=1))
         return known[length]
 
@@ -635,14 +697,15 @@ def offload_tokens_for(offload_gib: float | None, kv_tokens: int, kv_gib: float)
 
 
 def own_gpu_mib(pids: Sequence[int]) -> int:
-    """VRAM held by our own model processes: the holder's pid tree, plus any
-    ``VLLM::`` worker (vLLM renames its engine processes) — never "anything
-    called python", which would count a training job as ours."""
+    """VRAM held strictly by the target slot's own process tree (never discounting
+    unrelated co-resident or main-slot VLLM processes)."""
     family = set(pids)
+    if not family:
+        return 0
     own = 0
     try:
         for a in _gpu.compute_apps():
-            if a.pid in family or (a.process_name or "").startswith("VLLM::"):
+            if a.pid in family:
                 own += a.used_mib
     except Exception:  # noqa: BLE001
         return 0
@@ -676,7 +739,16 @@ def estimate_payload(
 ) -> dict[str, Any]:
     entry = next((e for e in entries if e.repo_id == repo_id), None)
     kv_dtype, ssm_dtype = cache_flags(model)
-    ri, mi = _model_inputs(repo_id, util, ctx, entry, kv_dtype, ssm_dtype)
+    ri, mi = _model_inputs(
+        repo_id,
+        util,
+        ctx,
+        entry,
+        kv_dtype,
+        ssm_dtype,
+        model=model,
+        entries=entries,
+    )
     g = _gpu.gpu_summary()
     live = capacity.LiveFacts(
         gpu_responsive=_gpu.gpu_alive(),
@@ -689,11 +761,24 @@ def estimate_payload(
         actual_state=state,
     )
     r = capacity.compute(mi, util=util, ctx=ctx, max_num_seqs=seqs, live=live)
+    effective_native = (
+        min(r.ctx_max_model, int(model.ctx))
+        if model is not None and isinstance(model.ctx, int)
+        else r.ctx_max_model
+    )
     known: dict[int, tuple[Any, capacity.CapacityResult]] = {}
-    if mi.model_max_ctx == ctx:
+    if effective_native == ctx:
         known[ctx] = (ri, r)
     fit, fit_reason = _native_ctx_fit(
-        repo_id, util, entry, kv_dtype, ssm_dtype, native=mi.model_max_ctx, known=known,
+        repo_id,
+        util,
+        entry,
+        kv_dtype,
+        ssm_dtype,
+        native=effective_native,
+        known=known,
+        model=model,
+        entries=entries,
     )
     offload_gib = (
         float(kv_offload_gib) if kv_offload_gib is not None
@@ -877,7 +962,7 @@ def augment_state(
             "max_subagents": None,
         },
         "gpu_v1": gpu_payload(),
-        "vllm": dict(main_snapshot) if main_snapshot else {"reachable": False},
+        "vllm": dict(main_snapshot) if main_snapshot else _metrics.unreachable_snapshot(),
         "sizing": sizing_payload(
             main_snapshot, served_name=(model.id if model else None),
             max_num_seqs=seqs, full_ctx=full_ctx,
@@ -950,6 +1035,11 @@ def register(app: FastAPI, rt: Any) -> None:
         if not repo and not req_key:
             return JSONResponse({"error": "repo_id is required"}, status_code=400)
         key = key_for_repo(rt.registry, repo, body.get("backend"), key=req_key)
+        if req_key and key is None and not repo:
+            return JSONResponse(
+                {"error": f"no registry model matches {req_key!r}"},
+                status_code=404,
+            )
         model = rt.registry.models.get(key) if key else None
         # If estimating a resident that is already live, discount ITS cgroup;
         # for a main-slot estimate, discount whichever main model holds the slot.
@@ -961,15 +1051,26 @@ def register(app: FastAPI, rt: Any) -> None:
         pids = await _app.asyncio.to_thread(_view_pids, view)
         running_argv = cmdline_of(view.pid) if view and view.pid else []
         raw_off = body.get("kv_offload_gib")
+        raw_util = body.get("util", 0.96)
+        raw_ctx = body.get("ctx", DEFAULT_MODEL_MAX_CTX)
+        raw_seqs = body.get("max_num_seqs", 1)
         try:
+            if any(isinstance(v, bool) for v in (raw_util, raw_ctx, raw_seqs, raw_off) if v is not None):
+                raise ValueError("numeric parameters must not be booleans")
+            est_util = float(raw_util)
+            est_ctx = int(raw_ctx)
+            est_seqs = int(raw_seqs)
+            est_off = float(raw_off) if raw_off is not None else None
+            if not math.isfinite(est_util) or (est_off is not None and not math.isfinite(est_off)):
+                raise ValueError("numeric parameters must be finite")
             return await _app.asyncio.to_thread(
                 estimate_payload,
-                kv_offload_gib=(float(raw_off) if raw_off is not None else None),
+                kv_offload_gib=est_off,
                 running_offload_gib=float_flag(running_argv, "--kv-offloading-size"),
                 repo_id=model.repo if model else str(repo),
-                util=float(body.get("util", 0.96)),
-                ctx=int(body.get("ctx", DEFAULT_MODEL_MAX_CTX)),
-                seqs=int(body.get("max_num_seqs", 1)),
+                util=est_util,
+                ctx=est_ctx,
+                seqs=est_seqs,
                 model=model,
                 entries=entries(),
                 own_pids=pids,
@@ -995,19 +1096,36 @@ def register(app: FastAPI, rt: Any) -> None:
         except (TypeError, ValueError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
         model = rt.registry.models[key]
-        # A model whose registry ctx is a pinned number has that number as its
-        # validated ceiling on this card (GLM: 327,680; the checkpoint claims
-        # 1,048,576 and does not fit). Refuse rather than clamp: a launch that
-        # silently serves a third of the asked-for context is the kind of
-        # disagreement between control and reality this rewrite exists to end.
+        spec = rt.specs.get(key)
         want_ctx = argv.get("--max-model-len")
-        if want_ctx is not None and isinstance(model.ctx, int) and int(want_ctx) > model.ctx:
+        if spec is not None and not spec.ctx_tokens:
             return JSONResponse(
-                {"error": f"{key} is validated to {model.ctx:,} tokens on this card, not "
-                          f"{int(want_ctx):,}. models.toml pins it; raise it there with the "
-                          "measurement that justifies it."},
+                {
+                    "error": spec.ctx_error
+                    or f"{key} has no known context length (not in local hub cache)"
+                },
                 status_code=409,
             )
+        # Enforce both pinned registry ceilings and resolved native checkpoint ceilings.
+        if want_ctx is not None:
+            ceiling = (
+                model.ctx
+                if isinstance(model.ctx, int)
+                else (spec.ctx_tokens if (spec is not None and spec.ctx_tokens) else rt.routes.ctx_for(model))
+            )
+            if ceiling and int(want_ctx) > ceiling:
+                if isinstance(model.ctx, int):
+                    msg = (
+                        f"{key} is validated to {model.ctx:,} tokens on this card, not "
+                        f"{int(want_ctx):,}. models.toml pins it; raise it there with the "
+                        "measurement that justifies it."
+                    )
+                else:
+                    msg = (
+                        f"{key} supports at most {ceiling:,} native context tokens, not "
+                        f"{int(want_ctx):,}."
+                    )
+                return JSONResponse({"error": msg}, status_code=409)
         holder = _app._main_holder(rt, rt.routes.live())
         if model.slot == "resident":
             if key in rt.routes.live() and action != "restart":
@@ -1019,7 +1137,17 @@ def register(app: FastAPI, rt: Any) -> None:
             if key in rt.routes.live() and action == "restart":
                 label, verb = f"restart {key}", "start"
                 def work() -> Any:
-                    rt.control.stop(key, forget_intent=False)
+                    restart_fn = getattr(rt.control, "restart_resident", None)
+                    if callable(restart_fn):
+                        return restart_fn(
+                            key,
+                            on_progress=_app._progress_publisher(rt.hub, key, rt.boot),
+                            util=util,
+                            argv_overrides=argv,
+                        )
+                    stopped = rt.control.stop(key, forget_intent=False)
+                    if isinstance(stopped, _control.Refusal):
+                        return stopped
                     return rt.control.start(
                         key, on_progress=_app._progress_publisher(rt.hub, key, rt.boot),
                         util=util, argv_overrides=argv,
@@ -1052,8 +1180,10 @@ def register(app: FastAPI, rt: Any) -> None:
                 key, on_progress=_app._progress_publisher(rt.hub, key, rt.boot),
                 util=util, argv_overrides=argv,
             )
-        _app._claim(rt, verb, key, label)
-        _app.asyncio.create_task(_app._run_mutation(rt, label, work, action=verb, key=key))
+        mut_id = _app._claim(rt, verb, key, label)
+        _app.asyncio.create_task(
+            _app._run_mutation(rt, label, work, action=verb, key=key, mutation_id=mut_id)
+        )
         return JSONResponse({"accepted": True, "action": action, "key": key}, status_code=202)
 
     @app.post("/api/server/start")
@@ -1081,22 +1211,50 @@ def register(app: FastAPI, rt: Any) -> None:
 
     @app.post("/api/server/stop")
     async def api_server_stop(body: dict[str, Any] | None = None) -> Any:
-        if rt.busy is not None:
-            return _abort_busy()
-        live_map = rt.routes.live()
-        req_key = key_for_repo(
-            rt.registry,
-            (body or {}).get("repo_id"),
-            (body or {}).get("backend"),
-            key=(body or {}).get("key"),
-        ) if body else None
-        target = req_key if (req_key and req_key in live_map) else _app._main_holder(rt, live_map)
-        if target is None:
-            return JSONResponse({"error": "nothing holds the main slot"}, status_code=409)
-        _app._claim(rt, "stop", target, f"stop {target}")
+        payload = body or {}
+        explicit_target = any(payload.get(k) for k in ("key", "repo_id", "backend"))
+        if explicit_target:
+            req_key = key_for_repo(
+                rt.registry,
+                payload.get("repo_id"),
+                payload.get("backend"),
+                key=payload.get("key"),
+            )
+            if req_key is None:
+                return JSONResponse(
+                    {"error": f"no registry model matches {payload.get('key') or payload.get('repo_id')!r}"},
+                    status_code=404,
+                )
+            if rt.busy is not None:
+                if rt.busy.get("key") == req_key:
+                    return _abort_busy()
+                return JSONResponse(
+                    {"error": f"servedeck is busy: {rt.busy.get('label')}"},
+                    status_code=409,
+                )
+            live_map = rt.routes.live()
+            if req_key not in live_map:
+                return JSONResponse(
+                    {"error": f"{req_key} is not running"},
+                    status_code=409,
+                )
+            target = req_key
+        else:
+            if rt.busy is not None:
+                return _abort_busy()
+            live_map = rt.routes.live()
+            target = _app._main_holder(rt, live_map)
+            if target is None:
+                return JSONResponse({"error": "nothing holds the main slot"}, status_code=409)
+        mut_id = _app._claim(rt, "stop", target, f"stop {target}")
         _app.asyncio.create_task(
             _app._run_mutation(
-                rt, f"stop {target}", lambda: rt.control.stop(target), action="stop", key=target
+                rt,
+                f"stop {target}",
+                lambda: rt.control.stop(target),
+                action="stop",
+                key=target,
+                mutation_id=mut_id,
             )
         )
         return JSONResponse({"accepted": True, "action": "stop", "key": target}, status_code=202)
@@ -1108,12 +1266,24 @@ def register(app: FastAPI, rt: Any) -> None:
                 {"error": f"servedeck is busy: {rt.busy.get('label')}"}, status_code=409
             )
         async with rt.lock:
+            rt.mutation_epoch += 1
             rt.busy = {"action": "adopt", "key": "", "label": "adopt"}
             try:
                 result = await _app.asyncio.to_thread(rt.control.adopt)
+                rt.mutation_epoch += 1
                 live_after = await _app.asyncio.to_thread(rt.routes.refresh)
+                _app._publish_result(rt.hub, "adopt", result, boot=rt.boot)
             finally:
                 rt.busy = None
+                rt.mutation_epoch += 1
+                rt.completed_mutation_epoch = rt.mutation_epoch
+        epoch_after = rt.mutation_epoch
+        try:
+            state = await _app.build_state(rt)
+            if epoch_after == rt.mutation_epoch:
+                _app._install_state(rt, state, epoch_after, always_publish=True)
+        except Exception:  # noqa: BLE001 - adopt succeeded even if state rebuild hiccups
+            log.exception("post-adopt state rebuild failed")
         holder = _app._main_holder(rt, live_after)
         view = rt.routes.live_view(holder) if holder else None
         return {

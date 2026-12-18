@@ -10,7 +10,7 @@
 - Checks the host (`servedeck doctor`): `kernel.yama.ptrace_scope`, leaked `/dev/shm/vllm_offload_*.mmap` buffers, weights on disk and the GPU power cap.
 
 ## Limits
-- Linux with a systemd user session, one NVIDIA GPU, and vLLM builds you provide. Version 0.1.0, alpha. Loopback only, no authentication.
+- Linux with a systemd user session, one NVIDIA GPU, and vLLM builds you provide. Version 0.1.0, alpha. Binds loopback by default; non-loopback binds require `SERVEDECK_API_TOKEN_FILE` (Bearer auth + browser session login).
 - A model switch stops the running model, waits for the GPU to release its memory, then boots the next one. A measured Flash-Next boot took 137 seconds warm.
 - The docs are one workstation's operating record (an RTX PRO 6000 Blackwell), with a date on every measurement.
 

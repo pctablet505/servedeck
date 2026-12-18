@@ -6,7 +6,7 @@ Self-contained working guide for automated coding and review agents operating on
 
 *(Create a repo-local `.venv` via `python3 -m venv .venv && .venv/bin/python -m pip install -e ".[dev]"` so `tests/test_cli_control.py` executes all 16 console-script tests instead of skipping.)*
 
-- **Everyday non-e2e test suite (35 modules including `tests/test_cli_control.py`, `tests/test_hygiene.py`, and `tests/test_site.py`; caps parallel workers at `12`):**
+- **Everyday non-e2e test suite (37 modules including `tests/test_cli_control.py`, `tests/test_hygiene.py`, and `tests/test_site.py`; caps parallel workers at `12`):**
   ```bash
   .venv/bin/python -m pytest -q -rs -n auto --maxprocesses=12 -p no:cacheprovider \
     --ignore=tests/test_e2e_real.py \
@@ -18,7 +18,7 @@ Self-contained working guide for automated coding and review agents operating on
   ```bash
   .venv/bin/python -m mkdocs build --strict -d <out-dir>
   ```
-- **CI workflows:** `.github/workflows/ci.yml` runs on every `push` to `main` and every `pull_request` (`.venv` editable install, all 35 non-e2e modules with `-rs`, and out-of-tree `mkdocs build --strict`); `.github/workflows/pages.yml` builds and publishes the site with SHA-pinned GitHub Actions.
+- **CI workflows:** `.github/workflows/ci.yml` runs on every `push` to `main` and every `pull_request` (`.venv` editable install, all non-e2e modules with `-rs`, and out-of-tree `mkdocs build --strict`); `.github/workflows/pages.yml` builds and publishes the site with SHA-pinned GitHub Actions.
 
 ## Non-Negotiable Invariants
 

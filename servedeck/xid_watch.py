@@ -51,8 +51,12 @@ overwritten::
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import re
+import tempfile
+import threading
 import time
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
@@ -240,6 +244,13 @@ def default_crash_reports_dir(*, state_dir: Path | None = None) -> Path:
     return base / CRASH_REPORTS_DIRNAME
 
 
+_XID_WRITE_LOCK = threading.Lock()
+
+
+def _as_utc(dt: datetime) -> datetime:
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
 def _append_line(path: Path, record: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a", encoding="utf-8") as fh:
@@ -255,16 +266,17 @@ def record_xid_events(events: Sequence[dict[str, Any]], path: Path) -> list[dict
     belt and braces against two overlapping scan windows re-parsing the same
     journal lines.
     """
-    existing = {(e.get("ts"), e.get("raw_line")) for e in _telemetry.read_jsonl(path)}
-    written: list[dict[str, Any]] = []
-    for event in events:
-        key = (event.get("ts"), event.get("raw_line"))
-        if key in existing:
-            continue
-        existing.add(key)
-        _append_line(path, event)
-        written.append(event)
-    return written
+    with _XID_WRITE_LOCK:
+        existing = {(e.get("ts"), e.get("raw_line")) for e in _telemetry.read_jsonl(path)}
+        written: list[dict[str, Any]] = []
+        for event in events:
+            key = (event.get("ts"), event.get("raw_line"))
+            if key in existing:
+                continue
+            existing.add(key)
+            _append_line(path, event)
+            written.append(event)
+        return written
 
 
 # ---------------------------------------------------------------------------
@@ -289,25 +301,39 @@ def build_crash_report(
 
     window_samples: list[dict[str, Any]] = []
     if anchor_ts is not None:
-        anchor_dt = datetime.fromisoformat(anchor_ts)
-        for sample in _telemetry.last_samples(_CRASH_REPORT_SAMPLE_LOOKBACK, state_dir=state_dir):
-            ts = sample.get("ts")
-            if not isinstance(ts, str):
-                continue
-            try:
-                sample_dt = datetime.fromisoformat(ts)
-            except ValueError:
-                continue
-            delta = (anchor_dt - sample_dt).total_seconds()
-            if 0 <= delta <= 60:
-                window_samples.append(sample)
+        try:
+            anchor_dt = _as_utc(datetime.fromisoformat(anchor_ts))
+        except ValueError:
+            anchor_dt = None
+        if anchor_dt is not None:
+            for sample in _telemetry.last_samples(_CRASH_REPORT_SAMPLE_LOOKBACK, state_dir=state_dir):
+                ts = sample.get("ts")
+                if not isinstance(ts, str):
+                    continue
+                try:
+                    sample_dt = _as_utc(datetime.fromisoformat(ts))
+                except ValueError:
+                    continue
+                delta = (anchor_dt - sample_dt).total_seconds()
+                if 0 <= delta <= 60:
+                    window_samples.append(sample)
 
     live_models: list[dict[str, Any]] = []
+    unit_prefix = "model-"
     try:
-        unit_names = _units.list_model_units(run=units_runner)
+        from . import settings as _settings
+
+        unit_prefix = _settings.get().unit_prefix
+    except Exception:  # noqa: BLE001
+        unit_prefix = "model-"
+    try:
+        if unit_prefix == "model-":
+            unit_names = _units.list_model_units(run=units_runner)
+        else:
+            unit_names = _units.list_units(f"{unit_prefix}*", run=units_runner)
     except _units.UnitError as exc:
         unit_names = []
-        live_models.append({"error": f"could not list model-* units: {exc}"})
+        live_models.append({"error": f"could not list {unit_prefix}* units: {exc}"})
     for unit_name in unit_names:
         try:
             state = _units.show(unit_name, run=units_runner)
@@ -347,12 +373,24 @@ def write_crash_report(report: dict[str, Any], *, state_dir: Path | None = None)
     directory.mkdir(parents=True, exist_ok=True)
     anchor = report.get("anchor_ts") or report.get("written_at") or _telemetry.now_iso()
     safe = anchor.replace(":", "-")
-    path = directory / f"{safe}.json"
-    n = 2
-    while path.exists():
-        path = directory / f"{safe}-{n}.json"
-        n += 1
-    path.write_text(json.dumps(report, indent=2, sort_keys=False) + "\n", encoding="utf-8")
+    payload = json.dumps(report, indent=2, sort_keys=False) + "\n"
+    with _XID_WRITE_LOCK:
+        path = directory / f"{safe}.json"
+        n = 2
+        while path.exists():
+            path = directory / f"{safe}-{n}.json"
+            n += 1
+        fd, tmp_name = tempfile.mkstemp(dir=str(directory), prefix=".crash-", suffix=".json.tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_name, path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+            raise
     return path
 
 
@@ -422,7 +460,7 @@ class XidWatcher:
 
         events = parse_xid_lines(proc.stdout or "", tzinfo=tzinfo)
         if last_seen_iso is not None:
-            events = [e for e in events if e.get("ts") and e["ts"] > last_seen_iso]
+            events = [e for e in events if e.get("ts") and e["ts"] >= last_seen_iso]
 
         new_events = record_xid_events(events, self.xid_log_path())
         fatal = [e for e in new_events if e.get("severity") == "fatal"]
@@ -474,18 +512,20 @@ def recent_xids(n: int = 20, *, state_dir: Path | None = None) -> list[dict[str,
 
 
 def last_crash_report(*, state_dir: Path | None = None) -> dict[str, Any] | None:
-    """The most recently written crash report, or ``None`` if none exist.
-    Never raises."""
+    """The most recently written valid crash report, or ``None`` if none exist.
+    Never raises; skips corrupt/truncated files rather than hiding earlier reports."""
     directory = default_crash_reports_dir(state_dir=state_dir)
     if not directory.is_dir():
         return None
     files = sorted(p for p in directory.iterdir() if p.is_file() and p.suffix == ".json")
-    if not files:
-        return None
-    try:
-        return json.loads(files[-1].read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
+    for candidate in reversed(files):
+        try:
+            parsed = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -529,7 +569,7 @@ def check_fatal_xid_needs_reboot(
     if not anchor:
         return CheckResult(name, True, "latest crash report has no usable timestamp")
     try:
-        report_dt = datetime.fromisoformat(anchor)
+        report_dt = _as_utc(datetime.fromisoformat(anchor))
     except ValueError:
         return CheckResult(name, True, f"latest crash report timestamp {anchor!r} is unparseable")
 
@@ -541,10 +581,11 @@ def check_fatal_xid_needs_reboot(
             f"a fatal Xid was recorded at {anchor}; could not determine this boot's start "
             "time to check whether a reboot already happened",
         )
-    if report_dt > bt:
+    bt_utc = _as_utc(bt)
+    if report_dt > bt_utc:
         return CheckResult(name, False, f"a fatal Xid was recorded at {anchor}; the card needs a reboot")
     return CheckResult(
         name,
         True,
-        f"latest fatal Xid ({anchor}) predates the current boot ({bt.isoformat()}); already recovered",
+        f"latest fatal Xid ({anchor}) predates the current boot ({bt_utc.isoformat()}); already recovered",
     )

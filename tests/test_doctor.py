@@ -6,6 +6,7 @@ the only two ports the hard rules allow this test suite to touch.
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -275,7 +276,7 @@ def test_check_port_live_lfm2_on_8007():
     m = _fake_model(key="lfm2", id="LFM2.5-350M", port=8007)
     r = doctor.check_port(m, timeout=2.0)
     assert r.ok is True, r.detail
-    assert "listening" in r.detail
+    assert r.detail == "not listening" or "listening, serves" in r.detail, r.detail
 
 
 def test_check_port_live_gateway_on_8010():
@@ -286,9 +287,9 @@ def test_check_port_live_gateway_on_8010():
     the v1 -> v2 cutover it changes owner entirely.  The property under test is
     that check_port reports honestly either way — ok when the expected id is
     served, a detail naming the HTTP status when the gateway answers but has
-    no model behind it (a real 503 seen on 2026-09-14), and ok "not listening"
-    when nothing answers at all (servedeck stopped, or a test sandbox with no
-    route to it).
+    no model behind it (a real 503 seen on 2026-09-14) or requires auth (401),
+    and ok "not listening" when nothing answers at all (servedeck stopped, or
+    a test sandbox with no route to it).
     """
     m = _fake_model(key="gw", id="Qwen3.8-27B-NVFP4", port=8010)
     r = doctor.check_port(m, timeout=2.0)
@@ -296,7 +297,7 @@ def test_check_port_live_gateway_on_8010():
         assert "Qwen3.8-27B-NVFP4" in r.detail or r.detail in ("ok", "not listening"), r.detail
     else:
         assert "HTTP" in r.detail or "expected one of" in r.detail, r.detail
-        assert "503" in r.detail or "expected one of" in r.detail, r.detail
+        assert any(tok in r.detail for tok in ("503", "401", "403", "expected one of")), r.detail
 def test_a_client_reference_to_a_remote_host_is_reported_but_never_probed(tmp_path):
     """doctor must not send a request off this box.
 
@@ -390,7 +391,7 @@ def test_check_port_against_the_real_live_gateway_on_8010():
 
     ids = [e.get("id") for e in live.json().get("data", [])]
     if m.id in ids:
-        assert r.ok is True and "listening" in r.detail, r
+        assert r.ok is True and "listening, serves" in r.detail, r
     else:
         assert r.ok is False and "expected one of" in r.detail, r
 
@@ -464,15 +465,42 @@ def test_check_model_units_list_failure_is_reported_not_raised():
     assert "could not list model-* units" in results[0].detail
 
 
-@pytest.mark.skipif(__import__("shutil").which("systemctl") is None, reason="needs systemctl")
+def _has_user_systemd_bus() -> bool:
+    if shutil.which("systemctl") is None:
+        return False
+    try:
+        proc = subprocess.run(
+            ["systemctl", "--user", "show", "-p", "Version", "--no-pager"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+@pytest.mark.skipif(not _has_user_systemd_bus(), reason="needs systemctl user bus")
 def test_check_model_units_live_real_systemctl():
     """Against the box's OWN systemctl --user (read-only `list-units`, never
     start/stop/enable/disable — the same carve-out the live :8007/:8010 GETs
-    use). No model-* unit exists yet on this box (P1-P4's supervisor has never
-    launched one), so every registry model is expected 'not running'."""
+    use). Every registry model must be reported cleanly; if the host happens to
+    be running an extra `model-*` unit from another branch/config, doctor must
+    surface it as a stray failure rather than crashing."""
     reg = models.load(REPO_ROOT / "models.toml")
-    results = doctor.check_model_units(reg)
-    assert all(r.ok for r in results), results
+    results = doctor.check_model_units(reg, unit_prefix="model-")
+    by_name = {r.name: r for r in results}
+    assert "model units" not in by_name, results
+    known = {f"unit (model-{key})" for key in reg.models}
+    for name in known:
+        assert name in by_name, results
+        assert by_name[name].detail in ("running", "not running") or "failed" in by_name[name].detail, by_name[name]
+        assert by_name[name].ok is ("failed" not in by_name[name].detail), by_name[name]
+    for r in results:
+        if r.name not in known:
+            assert r.ok is False, r
+            assert "is a live unit, but models.toml has no model with key" in r.detail, r
 
 
 # --------------------------------------------------------------------------- #

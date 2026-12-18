@@ -374,7 +374,7 @@ so `sanitize_tool_tags = true`, and servedeck repairs the **response** as well a
 so the broken key never reaches the client. Fixing this upstream in `glm47_moe.py`'s streaming state
 machine is still open. `capture = false` and also needs `SERVEDECK_GLM_CAPTURE=1` in the
 environment before anything is written, because bodies contain everything the user typed; the
-predecessor defaulted capture to on and wrote full bodies to `/tmp/glm-capture` with no retention.
+predecessor defaulted capture to on and wrote full bodies into a world-readable scratch directory with no retention.
 
 The `glm47` reasoning parser was checked and cleared: an online report says this adapter class
 discards replies, and on this build it does not reproduce (5/5 sampled replies had reasoning and

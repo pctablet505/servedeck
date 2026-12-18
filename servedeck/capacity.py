@@ -300,7 +300,13 @@ def compute(
         )
 
     # ---------------------------------------------------------- validation
-    if isinstance(util, bool) or not isinstance(util, (int, float)) or not math.isfinite(util) or not (0.0 < util <= 1.0):
+    util_invalid = (
+        isinstance(util, bool)
+        or not isinstance(util, (int, float))
+        or not math.isfinite(util)
+        or not (0.0 < util <= 1.0)
+    )
+    if util_invalid:
         findings.append(
             Finding(
                 code="UTIL_OUT_OF_RANGE",
@@ -311,7 +317,8 @@ def compute(
             )
         )
 
-    if isinstance(ctx, bool) or not isinstance(ctx, int) or ctx < 1:
+    ctx_invalid = isinstance(ctx, bool) or not isinstance(ctx, int) or ctx < 1
+    if ctx_invalid:
         findings.append(
             Finding(
                 code="CTX_INVALID",
@@ -322,7 +329,8 @@ def compute(
             )
         )
 
-    if isinstance(max_num_seqs, bool) or not isinstance(max_num_seqs, int) or max_num_seqs < 1:
+    seqs_invalid = isinstance(max_num_seqs, bool) or not isinstance(max_num_seqs, int) or max_num_seqs < 1
+    if seqs_invalid:
         findings.append(
             Finding(
                 code="MAX_NUM_SEQS_INVALID",
@@ -333,7 +341,7 @@ def compute(
             )
         )
 
-    if m.model_max_ctx > 0 and ctx > m.model_max_ctx:
+    if not ctx_invalid and m.model_max_ctx > 0 and ctx > m.model_max_ctx:
         findings.append(
             Finding(
                 code="CTX_ABOVE_CEILING",
@@ -346,6 +354,26 @@ def compute(
                 fix=f"Lower ctx to at most {m.model_max_ctx:,}.",
             )
         )
+
+    if util_invalid or ctx_invalid or seqs_invalid:
+        empty_bar = CapacityBar(weights_pct=0.0, kv_pct=0.0, overhead_pct=0.0, free_pct=0.0)
+        return CapacityResult(
+            budget_gib=0.0,
+            kv_gib=0.0,
+            kv_tokens=0,
+            concurrency_x=0.0,
+            agents_at_ctx=0,
+            effective_parallel=0,
+            max_single_ctx=0,
+            ctx_max_model=m.model_max_ctx,
+            ctx_max_fit=0,
+            confidence="unknown" if m.weights_source == "unknown" else m.trust,
+            bar=empty_bar,
+            findings=tuple(findings),
+            can_apply=False,
+        )
+
+    total_gib_basis = total_mib_basis / 1024.0
 
     # ------------------------------------------------------- weights/budget
     weights_unknown = False
@@ -375,7 +403,7 @@ def compute(
         weights_unknown = True
 
     overhead_gib = m.overhead_gib
-    budget_gib = util * GPU_TOTAL_GIB
+    budget_gib = util * total_gib_basis
     kv_gib = budget_gib - weights_gib - overhead_gib
 
     # Findings computed from weights we do not have are meaningless. Suppress
@@ -389,7 +417,7 @@ def compute(
         kv_gib = 0.0
         kv_gib_for_tokens = 0.0
     elif kv_gib <= 0:
-        util_min = _util_min_for(weights_gib, overhead_gib)
+        util_min = _util_min_for(weights_gib, overhead_gib, total_gib=total_gib_basis)
         findings.append(
             Finding(
                 code="WEIGHTS_EXCEED_BUDGET",
@@ -544,6 +572,7 @@ def compute(
             live.ptrace_scope == 0
             and not live.ptrace_scope_pinned
             and live.actual_state in ("READY", "STOPPED")
+            and not (live.actual_state == "STOPPED" and m.backend == "flashnext")
         ):
             findings.append(
                 Finding(
@@ -683,12 +712,15 @@ def compute(
             )
 
     bar = CapacityBar(
-        weights_pct=_pct(weights_gib),
-        kv_pct=_pct(max(kv_gib, 0.0)),
-        overhead_pct=_pct(overhead_gib),
+        weights_pct=_pct(weights_gib, total_gib=total_gib_basis),
+        kv_pct=_pct(max(kv_gib, 0.0), total_gib=total_gib_basis),
+        overhead_pct=_pct(overhead_gib, total_gib=total_gib_basis),
         free_pct=max(
             0.0,
-            100.0 - _pct(weights_gib) - _pct(max(kv_gib, 0.0)) - _pct(overhead_gib),
+            100.0
+            - _pct(weights_gib, total_gib=total_gib_basis)
+            - _pct(max(kv_gib, 0.0), total_gib=total_gib_basis)
+            - _pct(overhead_gib, total_gib=total_gib_basis),
         ),
     )
 

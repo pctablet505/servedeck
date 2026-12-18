@@ -52,6 +52,13 @@ def _configure_logging() -> None:
     #     journalctl --user -u servedeck | grep 'servedeck\.'
 
 
+def _bind_host(host: str) -> str:
+    h = host.strip()
+    if h.startswith("[") and h.endswith("]"):
+        return h[1:-1]
+    return h
+
+
 def main(argv: list[str] | None = None) -> int:
     _configure_logging()
     ap = argparse.ArgumentParser(prog="python -m servedeck", description="servedeck v2 server")
@@ -134,7 +141,7 @@ def main(argv: list[str] | None = None) -> int:
         uvicorn.run(
             "servedeck.app:create_app",
             factory=True,
-            host=cfg.listen_host,
+            host=_bind_host(cfg.listen_host),
             port=cfg.listen_port,
             reload=True,
             # --reload is given an import string, so there is no app instance
@@ -149,7 +156,7 @@ def main(argv: list[str] | None = None) -> int:
     application = _app.create_app(reconcile=not args.no_reconcile, telemetry=True)
     config = uvicorn.Config(
         application,
-        host=cfg.listen_host,
+        host=_bind_host(cfg.listen_host),
         port=cfg.listen_port,
         # The hard bound. Nothing below can make a stop exceed this, and the
         # unit's TimeoutStopSec=15 is comfortably above it, so systemd never
@@ -188,7 +195,7 @@ class _ShutdownClosesTheHub(uvicorn.Server):
     directly), and closing twice is idempotent.
     """
 
-    def __init__(self, config: uvicorn.Config, hub: object) -> None:
+    def __init__(self, config: uvicorn.Config, hub: object, *, control: object | None = None) -> None:
         super().__init__(config)
         # Handed in, not discovered. `config.loaded_app` is only populated once
         # `run()` has called `config.load()`, and it is the MIDDLEWARE-WRAPPED
@@ -198,10 +205,20 @@ class _ShutdownClosesTheHub(uvicorn.Server):
         # missing hub that degrades to "slower but still correct" is exactly
         # the kind of failure nothing reports.
         self._hub = hub
+        self._control = control
 
     def handle_exit(self, sig: int, frame: object) -> None:  # type: ignore[override]
         with contextlib.suppress(Exception):
             self._hub.close()  # type: ignore[attr-defined]
+        ctl = self._control
+        if ctl is None:
+            app_obj = getattr(self.config, "app", None)
+            rt = getattr(getattr(app_obj, "state", None), "rt", None)
+            ctl = getattr(rt, "control", None)
+        shutdown_ctl = getattr(ctl, "shutdown", None)
+        if callable(shutdown_ctl):
+            with contextlib.suppress(Exception):
+                shutdown_ctl()
         super().handle_exit(sig, frame)  # type: ignore[arg-type]
 
 

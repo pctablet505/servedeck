@@ -50,7 +50,8 @@ registry key and nothing else.
 | --- | --- | --- |
 | See what serves | `servedeck status` | instant |
 | Read a model's journal | `servedeck log flashnext -n 200` | instant, works with the dashboard down |
-| Prove a name reaches the weights | `servedeck smoke main` | one chat + one tool call through `:8010/v1` |
+| Query GPU telemetry & Xids | `servedeck gpu-log --hours 24` | instant, reads `state/telemetry/` and `state/crash_reports/` |
+| Prove a name reaches the weights | `servedeck smoke main` | one chat + one tool call (or embed/rerank check for pooling models) through `:8010/v1` |
 | Put a model in the main slot | `servedeck switch glm53` | stop + VRAM wait + boot (below) |
 | Start the small resident | `servedeck start lfm2` | ~102 s cold, 79 s of it CUDA-graph capture (e2e gate 2026-09-12; not re-measured) |
 | Stop a model | `servedeck stop flashnext` | ~11 s for Flash-Next (2026-09-17: last request 22:58:13, unit gone 22:58:24) |
@@ -83,9 +84,9 @@ argv overrides (`--max-model-len`, `--max-num-seqs`, `--kv-offloading-size`) for
 one launch. A launch above a model's pinned `ctx` is refused, not clamped — GLM is
 validated to 327,680 tokens here and its checkpoint claims 1,048,576. A plain `start`
 on the model already serving returns 409; only restart relaunches. `models.toml`'s
-`util` (flashnext 0.96, qwen27b 0.95, glm53 0.95) is the value each main model is
+`util` (ornith 0.94, flashnext 0.96, fp4local 0.96, qwen27b 0.40, glm53 0.95) is the value each main model is
 **proven** at and the one a launch uses when nobody asks for another; it is a default,
-**not a clamp**. The Configure panel will send anything from 0.05 to 0.99, and
+**not a clamp**. The Configure panel will send anything from 0.05 to 0.98, and
 `compute_util` only refuses with `not_enough_vram` when the card cannot fit the value
 asked for — so both directions are yours to get wrong, and the panel is the only way
 to set one: `servedeck start` and `servedeck switch` take no `--util` and no
@@ -215,7 +216,7 @@ restarting. Three causes seen here:
   request costs. Lowering `--kv-offloading-size` does not help — that buffer is host
   RAM, not VRAM. Seen twice on 2026-09-18, 22:16 and 22:22.
 - **An assert or `ValueError` naming a flag or a shape** — the flag is wrong for the
-  build, not the box. Reasons per model in the model pages ([flashnext](models/flashnext.md), [qwen27b](models/qwen27b.md),
+  build, not the box. Reasons per model in the model pages ([ornith](models/ornith.md), [flashnext](models/flashnext.md), [qwen27b](models/qwen27b.md),
   [glm53](models/glm53.md), [lfm2](models/lfm2.md)), builds in
   [BUILDS.md](BUILDS.md).
 
@@ -360,5 +361,9 @@ A 409 from `POST /api/…` is the snapshot already answering, with `reason` one 
 `main_slot_busy` (use `switch`), `not_main_slot` (residents use `start`), `not_live`,
 `ctx_unresolved` or `unknown_model` — each re-checked inside `Control` against reality,
 the pre-check existing only so the common refusals arrive on the POST rather than as an
-SSE notice you had to be watching for. A cross-origin write to `/api` is refused;
-`/v1` stays open.
+SSE notice you had to be watching for. Cross-site writes to `/api` and state-changing endpoints
+are refused (`Origin` / `Sec-Fetch-Site`), requests with non-allowlisted `Host` headers are
+refused (`403`), and when `SERVEDECK_API_TOKEN_FILE` is set (required on non-loopback binds),
+Bearer auth protects `/v1`, `/api`, `/tokenize`, `/detokenize`, `/rerank`, `/score`, and
+`/metrics` while the browser dashboard authenticates via `GET /auth/login` and an `HttpOnly`
+session cookie + `X-Servedeck-CSRF`.

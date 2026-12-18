@@ -40,6 +40,8 @@ __all__ = [
     "VSCODE_CHAT_LM_PATH",
     "CODEX_CONFIG_PATH",
     "KIMI_CONFIG_PATH",
+    "BACKUP_ROOT",
+    "backup_root",
     "WIRE_TARGETS",
     "CtxResolver",
     "render_vscode",
@@ -63,9 +65,41 @@ VSCODE_CHAT_LM_PATH = Path.home() / ".config" / "Code" / "User" / "chatLanguageM
 CODEX_CONFIG_PATH = Path.home() / ".codex" / "config.toml"
 KIMI_CONFIG_PATH = Path.home() / ".kimi-code" / "config.toml"
 
-#: Where `servedeck wire --apply` backs up a file before overwriting it:
-#: state/backups/<YYYY-MM-DD>/<safe-name>.
-BACKUP_ROOT = _settings.get().state_dir / "backups"
+#: Optional override for where `servedeck wire --apply` writes backups.
+#: Resolved lazily via :func:`backup_root` so importing ``servedeck.wire``
+#: never triggers ``settings.get()`` at import time.
+BACKUP_ROOT: Path | None = None
+
+
+def backup_root() -> Path:
+    if BACKUP_ROOT is not None:
+        return BACKUP_ROOT
+    return _settings.get().state_dir / "backups"
+
+
+def _gateway_base_url() -> str:
+    try:
+        cfg = _settings.get()
+        return cfg.base_url
+    except _settings.SettingsError:
+        return GATEWAY_BASE_URL
+
+
+def _chat_completions_url() -> str:
+    try:
+        cfg = _settings.get()
+        if _settings.is_loopback_host(cfg.listen_host):
+            return f"http://localhost:{cfg.listen_port}/v1/chat/completions"
+        return f"{cfg.base_url}/v1/chat/completions"
+    except _settings.SettingsError:
+        return CHAT_COMPLETIONS_URL
+
+
+def _auth_enabled() -> bool:
+    try:
+        return _settings.get().api_token is not None
+    except _settings.SettingsError:
+        return False
 
 #: Prepended to every table servedeck owns, so a human editing the file by hand
 #: knows a `wire --apply` will overwrite it.
@@ -86,27 +120,12 @@ _VSCODE_OWNED_NAMES = frozenset({_VSCODE_GROUP_NAME, "local_llm"})
 _DEFAULT_MAX_OUTPUT_TOKENS = 4096
 
 
-#: ``--convert`` values with which vLLM serves a generation checkpoint as a pooling model.
-_POOLING_CONVERTS = frozenset({"embed", "classify", "reward"})
-
-
-def _flag_value(flags: tuple[str, ...], name: str) -> str | None:
-    """The value ``flags`` give to ``name``, written ``name value`` or ``name=value``; the last one wins, as in argparse.
-    None when the flag is absent."""
-    value = None
-    for i, arg in enumerate(flags):
-        if arg == name and i + 1 < len(flags):
-            value = flags[i + 1]
-        elif arg.startswith(name + "="):
-            value = arg[len(name) + 1:]
-    return value
-
-
 def _chats(m: _models.Model) -> bool:
-    """Whether a client can chat with the model. A pooling model (an embedder or a reranker, served with
-    ``--runner pooling`` or ``--convert embed|classify|reward``, in either spelling) answers /v1/embeddings or
-    /v1/rerank and never chat completions, so no client config lists it."""
-    return _flag_value(m.flags, "--runner") != "pooling" and _flag_value(m.flags, "--convert") not in _POOLING_CONVERTS
+    """Whether a client can chat with the model. Pooling models (embedders,
+    classifiers, reward models, rerankers configured via ``--runner pooling``,
+    ``--convert embed|classify|reward``, or ``--task embed|classify|reward|score``)
+    never answer chat completions, so no client config lists them."""
+    return not m.is_pooling
 
 
 def _vscode_entry(served_name: str, m: _models.Model, ctx: int) -> dict[str, Any]:
@@ -114,7 +133,7 @@ def _vscode_entry(served_name: str, m: _models.Model, ctx: int) -> dict[str, Any
     return {
         "id": served_name,
         "name": served_name,
-        "url": CHAT_COMPLETIONS_URL,
+        "url": _chat_completions_url(),
         "toolCalling": True,
         "vision": m.vision,
         # `thinking` is what makes VS Code REPLAY the previous turn's
@@ -153,7 +172,9 @@ def render_vscode(
 
     entries: list[dict[str, Any]] = []
     # A context of 0 is unknown (see make_default_ctx_resolver): left out.
-    main_models = [m for m in registry.models.values() if m.slot == "main" and resolve_ctx(m) > 0]
+    main_models = [
+        m for m in registry.models.values() if m.slot == "main" and _chats(m) and resolve_ctx(m) > 0
+    ]
     if main_models:
         # First in the list, so it is the obvious pick: "whatever is serving".
         # Every other entry names one model and 503s whenever the card holds a
@@ -222,15 +243,59 @@ def _section_end_line(lines: list[str], start: int) -> int:
     return table_end
 
 
+def _canonical_header_line(line: str) -> str:
+    """Strip CRLF, trailing whitespace, and any trailing ``# comment`` after a
+    TOML table header ``[...]`` (respecting quotes inside the header)."""
+    s = line.rstrip("\r\n").rstrip()
+    if not s.startswith("["):
+        return s
+    in_quote: str | None = None
+    escaped = False
+    for idx, ch in enumerate(s):
+        if in_quote is not None:
+            if in_quote == '"' and ch == "\\" and not escaped:
+                escaped = True
+                continue
+            if ch == in_quote and not escaped:
+                in_quote = None
+            escaped = False
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+        elif ch == "#":
+            return s[:idx].rstrip()
+    return s
+
+
+def _strip_toml_inline_comment(value: str) -> str:
+    """Remove an unquoted trailing ``# ...`` comment from a TOML value line."""
+    in_quote: str | None = None
+    escaped = False
+    for idx, ch in enumerate(value):
+        if in_quote is not None:
+            if in_quote == '"' and ch == "\\" and not escaped:
+                escaped = True
+                continue
+            if ch == in_quote and not escaped:
+                in_quote = None
+            escaped = False
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+        elif ch == "#":
+            return value[:idx].rstrip()
+    return value.rstrip()
+
+
 def _find_top_level_section(text: str, header: str) -> tuple[int, int] | None:
     """Byte span of the table starting at the line ``header`` (exact match,
-    trailing whitespace ignored), up to the next ``[`` table header (excluding
-    any trailing comment block belonging to that next table) or EOF. ``None``
-    if ``header`` does not appear as its own line."""
+    trailing whitespace and inline ``# comments`` ignored), up to the next
+    ``[`` table header (excluding any trailing comment block belonging to that
+    next table) or EOF. ``None`` if ``header`` does not appear as its own line."""
     lines = text.splitlines(keepends=True)
     start = None
     for i, line in enumerate(lines):
-        if line.rstrip("\n").rstrip("\r") == header:
+        if _canonical_header_line(line) == header:
             start = i
             break
     if start is None:
@@ -272,7 +337,7 @@ def _upsert_section(
         # re-running wire does not stack duplicate comments above the header.
         prefix_end = start
         preceding = text[:start].splitlines(keepends=True)
-        if preceding and preceding[-1].rstrip("\n") == _OWNED_COMMENT:
+        if preceding and preceding[-1].rstrip("\r\n") == _OWNED_COMMENT:
             prefix_end = start - len(preceding[-1])
         return text[:prefix_end] + block + text[end:]
 
@@ -297,9 +362,16 @@ def _slot_ctx(registry: _models.Registry, resolve_ctx: CtxResolver) -> int:
     request rejected by the engine. Under-promising costs context on the
     widest model; over-promising costs the request.
     """
-    lengths = [resolve_ctx(m) for m in registry.models.values() if m.slot == "main"]
+    lengths = [resolve_ctx(m) for m in registry.models.values() if m.slot == "main" and _chats(m)]
     lengths = [n for n in lengths if n > 0]
     return min(lengths) if lengths else 0
+
+
+def _unquote_toml_key(raw: str) -> str:
+    s = raw.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+        return s[1:-1]
+    return s
 
 
 def _upsert_top_level(text: str, data: dict[str, Any]) -> str:
@@ -312,10 +384,13 @@ def _upsert_top_level(text: str, data: dict[str, Any]) -> str:
     exactly where it is.
     """
     lines = text.splitlines(keepends=True)
-    first_table = next((i for i, l in enumerate(lines) if l.startswith("[")), len(lines))
+    first_table = next((i for i, l in enumerate(lines) if l.lstrip().startswith("[")), len(lines))
     remaining = dict(data)
     for i in range(first_table):
-        key = lines[i].split("=", 1)[0].strip()
+        stripped = lines[i].lstrip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        key = _unquote_toml_key(stripped.split("=", 1)[0])
         if key in remaining:
             rendered = _render_table_values({key: remaining.pop(key)})
             lines[i] = rendered + "\n"
@@ -330,24 +405,17 @@ def _remove_sections(
 ) -> str:
     """Delete every table whose header starts with ``prefix`` (excluding any in
     ``keep_headers``) AND is preceded by our generated-by comment — tables
-    servedeck wrote and no longer owns.
-
-    An upsert-only generator cannot retire anything: the ``[profiles.<key>]``
-    tables written before 2026-09-18 are the exact reason Codex refuses
-    ``--profile``, so leaving them in place would leave the bug in place.
-    Requiring our own comment above the header is what keeps this from
-    deleting a table the operator wrote by hand.
-    """
+    servedeck wrote and no longer owns."""
     lines = text.splitlines(keepends=True)
     out: list[str] = []
     i = 0
     while i < len(lines):
-        hdr = lines[i].rstrip("\n").rstrip("\r")
+        hdr = _canonical_header_line(lines[i])
         is_ours = (
             hdr.startswith(prefix)
             and (keep_headers is None or hdr not in keep_headers)
             and out
-            and out[-1].rstrip("\n") == _OWNED_COMMENT
+            and out[-1].rstrip("\r\n") == _OWNED_COMMENT
         )
         if not is_ours:
             out.append(lines[i])
@@ -393,24 +461,20 @@ def render_codex(
     key (``strings | grep -c`` is 0 in both), so it was noise.
     """
     text = existing_text
-    text = _upsert_section(
-        text,
-        "[model_providers.servedeck]",
-        {
-            "name": "servedeck",
-            "base_url": f"{GATEWAY_BASE_URL}/v1",
-            "wire_api": "responses",
-            # A cold boot of a big model is 4-10 minutes on this box and a
-            # restart mid-session is ordinary, so Codex's client needs the
-            # patience to ride one out instead of failing the turn. These
-            # three keys were verified present in the installed builds'
-            # ModelProviderInfo (they were hand-added to the pre-cutover
-            # config, and were lost when wiring moved to ~/.codex).
-            "request_max_retries": 2,
-            "stream_max_retries": 2,
-            "stream_idle_timeout_ms": 900_000,
-        },
-    )
+    codex_provider: dict[str, Any] = {
+        "name": "servedeck",
+        "base_url": f"{_gateway_base_url()}/v1",
+        "wire_api": "responses",
+        # A cold boot of a big model is 4-10 minutes on this box and a
+        # restart mid-session is ordinary, so Codex's client needs the
+        # patience to ride one out instead of failing the turn.
+        "request_max_retries": 2,
+        "stream_max_retries": 2,
+        "stream_idle_timeout_ms": 900_000,
+    }
+    if _auth_enabled():
+        codex_provider["env_key"] = "SERVEDECK_API_TOKEN"
+    text = _upsert_section(text, "[model_providers.servedeck]", codex_provider)
     text = _remove_sections(text, "[profiles.")
     ctx = _slot_ctx(registry, resolve_ctx)
     top: dict[str, Any] = {"model": _MAIN_ROUTE, "model_provider": "servedeck"}
@@ -459,7 +523,9 @@ def render_kimi(
     model, and ``[thinking] enabled = true``. Everything else (the managed
     kimi-code provider, other models, oauth, services) is left untouched."""
     resolved = {key: resolve_ctx(m) for key, m in registry.models.items()}
-    main_models = [m for m in registry.models.values() if m.slot == "main" and resolved[m.key] > 0]
+    main_models = [
+        m for m in registry.models.values() if m.slot == "main" and _chats(m) and resolved[m.key] > 0
+    ]
     # Retire only tables for models that left the registry, or that no client
     # can chat with (a pooling model). A model whose context is unknown right
     # now (weights not in the hub cache, a disk not mounted) keeps its table:
@@ -471,10 +537,11 @@ def render_kimi(
     text = _remove_sections(
         existing_text, '[models."servedeck/', keep_headers=wanted_headers
     )
+    kimi_api_key = "${SERVEDECK_API_TOKEN}" if _auth_enabled() else "local-no-auth"
     text = _upsert_section(
         text,
         "[providers.servedeck]",
-        {"type": "openai", "base_url": f"{GATEWAY_BASE_URL}/v1", "api_key": "local-no-auth"},
+        {"type": "openai", "base_url": f"{_gateway_base_url()}/v1", "api_key": kimi_api_key},
     )
     for key, m in registry.models.items():
         ctx = resolved[key]
@@ -523,11 +590,15 @@ def _set_kimi_default(text: str, name: str) -> str:
     purpose (kimi-code/k3) is theirs to keep."""
     lines = text.splitlines(keepends=True)
     for i, line in enumerate(lines):
-        if line.startswith("["):
+        stripped = line.lstrip()
+        if stripped.startswith("["):
             break
-        key, sep, value = line.partition("=")
-        if sep and key.strip() == "default_model":
-            if "servedeck/" not in value:
+        if not stripped or stripped.startswith("#"):
+            continue
+        key, sep, value = stripped.partition("=")
+        if sep and _unquote_toml_key(key) == "default_model":
+            val_no_comment = _strip_toml_inline_comment(value)
+            if "servedeck/" not in val_no_comment:
                 return text
             lines[i] = f'default_model = "{name}"\n'
             return "".join(lines)

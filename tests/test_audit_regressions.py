@@ -119,7 +119,10 @@ def test_bug01_main_glm_capture_does_not_raise_unbound_local_error(tmp_path, mon
     monkeypatch.setenv("SERVEDECK_MODELS", str(toml_path))
     monkeypatch.setenv("SERVEDECK_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setenv("SERVEDECK_UNIT_PREFIX", "sd-test-")
+    monkeypatch.delenv("SERVEDECK_HOST", raising=False)
+    monkeypatch.delenv("SERVEDECK_PORT", raising=False)
     monkeypatch.delenv(_glm.CAPTURE_ENV, raising=False)
+    _settings.reset()
     monkeypatch.setattr(_app, "create_app", lambda *a, **kw: type("A", (), {"state": type("S", (), {"rt": type("R", (), {"hub": None})()})()})())
     monkeypatch.setattr(_entry.uvicorn, "Config", lambda *a, **kw: object())
 
@@ -131,9 +134,15 @@ def test_bug01_main_glm_capture_does_not_raise_unbound_local_error(tmp_path, mon
             self.ran = True
 
     monkeypatch.setattr(_entry, "_ShutdownClosesTheHub", _NoopServer)
-    rc = _entry.main(["--glm-capture", "--no-reconcile", "--port", "18099"])
-    assert rc == 0
-    assert os.environ.get(_glm.CAPTURE_ENV) == "1"
+    try:
+        rc = _entry.main(["--glm-capture", "--no-reconcile", "--port", "18099"])
+        assert rc == 0
+        assert os.environ.get(_glm.CAPTURE_ENV) == "1"
+    finally:
+        os.environ.pop("SERVEDECK_HOST", None)
+        os.environ.pop("SERVEDECK_PORT", None)
+        os.environ.pop(_glm.CAPTURE_ENV, None)
+        _settings.reset()
 
 
 def test_bug01_configure_logging_handles_non_int_logging_attribute(monkeypatch):

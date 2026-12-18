@@ -105,17 +105,17 @@ echo "#    surfaces 30s into an unrelated-looking compile error."
 run "uv pip install --python \"$TARGET_DIR/.venv-glm53/bin/python\" torch==2.13.0 --torch-backend=cu130"
 echo
 
-echo "# 6. Realign nvcc with torch's cudart/nvrtc (build.sh's nvcc_ver=hdr_ver"
-echo "#    guard, lines ~53-68): nvcc, cudart and nvrtc are three separate pip"
-echo "#    packages and drift apart easily. Pin all three to the version this"
-echo "#    driver (595.84, CUDA 13.2 max) actually supports."
+echo "# 6. Realign nvcc/crt/nvvm with torch's cudart/nvrtc (build.sh's"
+echo "#    nvcc_ver=hdr_ver guard, lines ~53-68): pin all five CUDA 13.2.86"
+echo "#    packages so driver 595.84+ and glibc 2.43 compile cleanly."
 run "uv pip install --python \"$TARGET_DIR/.venv-glm53/bin/python\" --no-deps \\
-  nvidia-cuda-nvcc==13.2.86 nvidia-cuda-runtime==13.2.86 nvidia-cuda-nvrtc==13.2.86"
+  \"nvidia-cuda-nvcc==13.2.86\" \"nvidia-cuda-crt==13.2.86\" \"nvidia-nvvm==13.2.86\" \\
+  \"nvidia-cuda-runtime==13.2.86\" \"nvidia-cuda-nvrtc==13.2.86\""
 echo
 
-echo "# 7. lib64 shim (MANIFEST.toml [cuda].lib64_shim; build's own"
-echo "#    serve-opt.sh:170-175 creates this at serve time -- doing it here"
-echo "#    too means a fresh venv also links correctly before first serve)."
+echo "# 7. Unversioned .so symlinks CMake's FindCUDA needs, and the lib64"
+echo "#    shim (MANIFEST.toml [cuda].lib64_shim; docs/BUILDS.md)."
+run "(CU=\"$TARGET_DIR/.venv-glm53/lib/python3.13/site-packages/nvidia/cu13/lib\" && cd \"\$CU\" && for f in *.so.*; do base=\$(echo \"\$f\" | sed 's/\\.so\\..*/.so/'); [ -e \"\$base\" ] || ln -s \"\$f\" \"\$base\"; done)"
 run "CUDA_HOME=\"$TARGET_DIR/.venv-glm53/lib/python3.13/site-packages/nvidia/cu13\"; ln -sfn lib \"\$CUDA_HOME/lib64\""
 echo
 

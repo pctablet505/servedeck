@@ -131,9 +131,9 @@ not otherwise express, not an override of one it could.
 `chat_template_kwargs.reasoning_effort = "low"`.
 
 Do not add `main` or `local` as an alias or preset. The gateway synthesises both
-as aliases of whichever model holds the main slot (`routes.py:127`), resolved
-before the registry is consulted; a registry entry of that name would load and
-then be shadowed.
+as aliases of whichever model holds the main slot (`routes.py`), resolved
+before the registry is consulted; `models.py` rejects `main` and `local` as
+aliases or preset names with `RegistryError` at load time.
 
 ### GLM client-compatibility switches
 
@@ -190,18 +190,20 @@ overrides silently fall back to their default instead. Nothing here is required.
 
 | Variable | Default | Read in | For |
 |---|---|---|---|
-| `SERVEDECK_MODELS` | `<repo>/models.toml` | `settings.py:129` | The registry path. `SERVEDECK_MODELS_TOML` is a synonym. |
-| `SERVEDECK_STATE_DIR` | `<repo>/state` | `settings.py:132` | `desired.json`, `wire`'s dated backups, captures, the measurement store. |
-| `SERVEDECK_UNIT_PREFIX` | `model-` | `settings.py:135` | The systemd namespace servedeck owns. Only `model-` (production) or `sd-test-` (the suite); anything else fails loudly at startup rather than producing a discovery glob that matches nothing and reports a serving box as empty. |
-| `SERVEDECK_HOST` | `127.0.0.1` | `settings.py:144` | Listen address; no auth exists, so do not expose it. `python -m servedeck --host` sets it in the environment so the app and uvicorn agree. |
-| `SERVEDECK_PORT` | `8010` | `settings.py:143` | Listen port. `--port` sets it the same way. |
-| `SERVEDECK_LOG_LEVEL` | `INFO` | `__main__.py:27` | Level for the `servedeck` logger tree, whose one stderr handler is what puts reconcile's decisions in the journal. An unrecognised name falls back to `INFO`; uvicorn's access log is unaffected and stays on. |
-| `SERVEDECK_GPU_TOTAL_MIB` | `nvidia-smi`, else `0` | `limits.py:130` | Total VRAM for the capacity arithmetic. `0` means "cannot compute" and capacity blocks rather than sizing a KV cache against a number nobody measured. |
-| `SERVEDECK_OVERHEAD_GIB` | `4.7` | `limits.py:133` | VRAM that is neither weights nor KV (activations, CUDA graphs). Measured 4.3-4.5 GiB on two very different models; 4.7 errs high on purpose. |
-| `SERVEDECK_FRAG_MARGIN_MIB` | `4096` | `limits.py:134` | Fragmentation margin, reported as "thin" and never as "impossible": adding it to the *requirement* makes any utilisation above ~0.958 unsatisfiable, a bug this project shipped once. |
-| `SERVEDECK_TRAINING_MARKERS` | `~/Projects/local_llm/run/training_in_progress:~/.cache/algotrading/training_in_progress` | `limits.py:98` | Colon-separated lock files; if one exists, something else wants the GPU and `doctor` fails. Read at call time. The empty string leaves no markers at all. |
-| `SERVEDECK_HF_HUB_DIR` | `~/.cache/huggingface/hub` | `discovery.py:101` | Where the hub cache is read, which is what makes `ctx = "native"` and doctor's weights rows resolvable. Its docstring marks it "tests only"; treat it as a test seam, not an operator knob. |
-| `SERVEDECK_GLM_CAPTURE` | unset | `glm_policies.py:542` | The master capture switch (`1`, `true`, `yes`, `on`), needed alongside a route's own `capture = true`. |
+| `SERVEDECK_MODELS` | `<repo>/models.toml` | `settings.py` | The registry path. `SERVEDECK_MODELS_TOML` is a synonym. |
+| `SERVEDECK_STATE_DIR` | `<repo>/state` | `settings.py` | `desired.json`, `wire`'s dated backups, captures, the measurement store. |
+| `SERVEDECK_UNIT_PREFIX` | `model-` | `settings.py` | The systemd namespace servedeck owns. Only `model-` (production) or `sd-test-` (the suite); anything else fails loudly at startup rather than producing a discovery glob that matches nothing and reports a serving box as empty. |
+| `SERVEDECK_HOST` | `127.0.0.1` | `settings.py` | Listen address. Loopback binds run without auth unless `SERVEDECK_API_TOKEN_FILE` is set; non-loopback binds refuse to start without `SERVEDECK_API_TOKEN_FILE`. `python -m servedeck --host` sets it in the environment so the app and uvicorn agree. |
+| `SERVEDECK_PORT` | `8010` | `settings.py` | Listen port. `--port` sets it the same way. |
+| `SERVEDECK_API_TOKEN_FILE` | unset | `settings.py` | Path to a non-symlink regular file (owned by the current user, mode `0600`, 32–4096 printable non-whitespace ASCII bytes) holding the shared API token. Required for non-loopback binds and optional on loopback; enables Bearer auth across `/`, `/api/*`, `/v1/*`, `/tokenize`, `/detokenize`, `/rerank`, `/score`, `/metrics` and browser session login (`GET /auth/login`, `POST /api/auth/login`, `HttpOnly` cookie + `X-Servedeck-CSRF`). |
+| `SERVEDECK_EXTRA_HOSTS` | unset | `app.py` | Comma-separated extra hostnames or `host:port` authorities admitted by the DNS-rebinding `Host` allowlist (e.g. a reverse-proxy or LAN hostname). |
+| `SERVEDECK_LOG_LEVEL` | `INFO` | `__main__.py` | Level for the `servedeck` logger tree, whose one stderr handler is what puts reconcile's decisions in the journal. An unrecognised name falls back to `INFO`; uvicorn's access log is unaffected and stays on. |
+| `SERVEDECK_GPU_TOTAL_MIB` | `nvidia-smi`, else `0` | `limits.py` | Total VRAM for the capacity arithmetic (must be >= 1 when set). `0` means "cannot compute" and capacity blocks rather than sizing a KV cache against a number nobody measured. |
+| `SERVEDECK_OVERHEAD_GIB` | `4.7` | `limits.py` | VRAM that is neither weights nor KV (activations, CUDA graphs). Measured 4.3-4.5 GiB on two very different models; 4.7 errs high on purpose. |
+| `SERVEDECK_FRAG_MARGIN_MIB` | `4096` | `limits.py` | Fragmentation margin, reported as "thin" and never as "impossible": adding it to the *requirement* makes any utilisation above ~0.958 unsatisfiable, a bug this project shipped once. |
+| `SERVEDECK_TRAINING_MARKERS` | `~/Projects/local_llm/run/training_in_progress:~/.cache/algotrading/training_in_progress` | `limits.py` | Colon-separated lock files; if one exists, something else wants the GPU and `doctor` fails. Read at call time. The empty string leaves no markers at all. |
+| `SERVEDECK_HF_HUB_DIR` | `~/.cache/huggingface/hub` | `discovery.py` | Where the hub cache is read, which is what makes `ctx = "native"` and doctor's weights rows resolvable. Its docstring marks it "tests only"; treat it as a test seam, not an operator knob. |
+| `SERVEDECK_GLM_CAPTURE` | unset | `glm_policies.py` | The master capture switch (`1`, `true`, `yes`, `on`), needed alongside a route's own `capture = true`. |
 
 `limits.get()` caches on first call, so changing the three capacity overrides
 means restarting the unit.

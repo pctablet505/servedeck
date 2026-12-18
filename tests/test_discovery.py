@@ -748,9 +748,11 @@ def test_tier3_no_safetensors_available_is_unknown(tmp_path: Path) -> None:
 
 
 def test_unknown_weights_source_makes_capacity_raise_unknown_capacity_finding(tmp_path: Path) -> None:
-    """End-to-end proof of the CRITICAL rule: a resolve_inputs() refusal for
-    model_type=='qwen4_exp' must reach capacity.compute() as a blocking
-    UNKNOWN_CAPACITY finding, with can_apply forced False."""
+    """End-to-end proof of the offload rule: a resolve_inputs() refusal for
+    model_type=='qwen4_exp' must reach capacity.compute() as an
+    UNKNOWN_CAPACITY warning (non-blocking: can_apply stays True so the
+    operator is warned without being locked out of booting an unmeasured
+    offload model)."""
     from servedeck import capacity
 
     _make_repo(
@@ -931,16 +933,16 @@ def test_the_observation_store_lives_in_the_configured_state_dir(
     unit with its own StateDirectory does — and boots are recorded in one
     place and read from another, so every model reads "never booted" forever
     while the measurements pile up unseen."""
-    from servedeck import limits as _cfg
+    from servedeck import settings as _settings
 
     store = tmp_path / "elsewhere"
     monkeypatch.setenv("SERVEDECK_STATE_DIR", str(store))
-    _cfg.reset()
+    _settings.reset()
     try:
         assert default_measurements_path() == store / "measurements.json"
     finally:
         monkeypatch.delenv("SERVEDECK_STATE_DIR", raising=False)
-        _cfg.reset()
+        _settings.reset()
 
 
 # --------------------------------------------------------------------------- #

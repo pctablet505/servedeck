@@ -324,17 +324,17 @@ def test_flashnext_argv_matches_serve_sh_literal_text(registry):
     assert "--distributed-executor-backend" in m.flags and "mp" in m.flags
     assert "--enable-prefix-caching" in m.flags
 
-    # The script-default values (MAX_SEQS, MAX_BATCHED, MM_LIMIT_JSON, KV_DTYPE,
-    # SPEC_TOKENS) that models.toml pins as static flags.
-    assert 'MAX_SEQS:-1' in text
+    # The script-default values (MAX_BATCHED, KV_DTYPE, SPEC_TOKENS) that
+    # models.toml pins as static flags, plus intentional production overrides
+    # documented in models.toml:151-170 (--max-num-seqs 16 for parallel agents,
+    # image cap 256 for multi-step browser screenshot histories).
     assert 'MAX_BATCHED:-8192' in text
-    assert '{"image":2,"video":0}' in text
     assert 'KV_DTYPE:-auto' in text
     assert 'SPEC_TOKENS:-3' in text
     flags_text = " ".join(m.flags)
-    assert "--max-num-seqs 1" in flags_text
+    assert "--max-num-seqs 16" in flags_text
     assert "--max-num-batched-tokens 8192" in flags_text
-    assert '{"image":2,"video":0}' in flags_text
+    assert '{"image":256,"video":0}' in flags_text
     assert "--kv-cache-dtype auto" in flags_text
     assert '"num_speculative_tokens":3' in flags_text
 

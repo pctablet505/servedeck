@@ -33,6 +33,7 @@ import sys
 from datetime import date
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -109,8 +110,13 @@ def _table(headers: tuple[str, ...], rows: list[tuple[str, ...]]) -> str:
     return "\n".join(out)
 
 
+def _resolve_models_toml(args: argparse.Namespace) -> Path:
+    explicit = getattr(args, "models_toml", None)
+    return explicit if explicit is not None else default_models_toml()
+
+
 def _cmd_models(args: argparse.Namespace) -> int:
-    reg = _load_or_report(args.models_toml)
+    reg = _load_or_report(_resolve_models_toml(args))
     if reg is None:
         return 1
     print(
@@ -126,12 +132,12 @@ def _cmd_models(args: argparse.Namespace) -> int:
 
 
 def _backup_and_write(path: Path, old_content: str) -> Path:
-    backup_dir = _wire.BACKUP_ROOT / date.today().isoformat()
+    backup_dir = _wire.backup_root() / date.today().isoformat()
     return _wire.write_backup(backup_dir, path, old_content)
 
 
 def _cmd_wire(args: argparse.Namespace) -> int:
-    reg = _load_or_report(args.models_toml)
+    reg = _load_or_report(_resolve_models_toml(args))
     if reg is None:
         return 1
     resolve_ctx = _wire.make_default_ctx_resolver(
@@ -157,7 +163,7 @@ def _cmd_wire(args: argparse.Namespace) -> int:
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
-    results = _doctor.run_doctor(args.models_toml)
+    results = _doctor.run_doctor(_resolve_models_toml(args))
     print(_doctor.format_table(results))
     return 0 if _doctor.all_ok(results) else 1
 
@@ -168,12 +174,33 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 
 
 class _UnauthorizedError(Exception):
-    """The dashboard rejected our request with HTTP 401."""
+    """The dashboard rejected our request with HTTP 401 or 403."""
 
 
-def _auth_headers() -> dict[str, str]:
-    tok = _settings.get().api_token
-    return {"Authorization": f"Bearer {tok.decode('ascii')}"} if tok else {}
+def _should_send_bearer(url: str | None, cfg: _settings.Settings) -> bool:
+    if not url:
+        return True
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    host = (parts.hostname or "").lower()
+    if not host:
+        return False
+    if _settings.is_loopback_host(host):
+        return True
+    if parts.scheme.lower() == "https":
+        return True
+    cfg_host = (urlsplit(cfg.base_url).hostname or "").lower()
+    return bool(cfg_host and host == cfg_host)
+
+
+def _auth_headers(url: str | None = None) -> dict[str, str]:
+    cfg = _settings.get()
+    tok = cfg.api_token
+    if tok is None or not _should_send_bearer(url, cfg):
+        return {}
+    return {"Authorization": f"Bearer {tok.decode('ascii')}"}
 
 
 def _base_url(args: argparse.Namespace) -> str:
@@ -182,15 +209,20 @@ def _base_url(args: argparse.Namespace) -> str:
 
 def _get_json(base: str, path: str) -> Any | None:
     """GET, or None if the dashboard is not answering. Raises
-    :class:`_UnauthorizedError` on HTTP 401 so callers report an auth failure
-    instead of misreporting the dashboard as stopped or falling back locally."""
+    :class:`_UnauthorizedError` on HTTP 401/403 so callers report an auth/host
+    failure instead of misreporting the dashboard as stopped or falling back."""
+    target = f"{base}{path}"
     try:
-        response = httpx.get(f"{base}{path}", headers=_auth_headers(), timeout=_QUICK_TIMEOUT)
+        response = httpx.get(target, headers=_auth_headers(target), timeout=_QUICK_TIMEOUT)
     except httpx.HTTPError:
         return None
     if response.status_code == 401:
         raise _UnauthorizedError(
-            f"error: 401 unauthorized at {base}{path} (check SERVEDECK_API_TOKEN_FILE)"
+            f"error: 401 unauthorized at {target} (check SERVEDECK_API_TOKEN_FILE)"
+        )
+    if response.status_code == 403:
+        raise _UnauthorizedError(
+            f"error: 403 forbidden at {target}: {_error_of(response)}"
         )
     if response.status_code != 200:
         return None
@@ -292,31 +324,50 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 def _cmd_log(args: argparse.Namespace) -> int:
     base = _base_url(args)
+    target = f"{base}/api/log/{args.key}?lines={args.lines}"
     try:
-        payload = _get_json(base, f"/api/log/{args.key}?lines={args.lines}")
-        up = _dashboard_up(base) if payload is None else True
-    except _UnauthorizedError as exc:
-        print(exc, file=sys.stderr)
-        return 1
-    if payload is None:
-        if up:
+        response = httpx.get(target, headers=_auth_headers(target), timeout=_QUICK_TIMEOUT)
+    except httpx.HTTPError:
+        response = None
+    if response is not None:
+        if response.status_code == 401:
+            print(
+                f"error: 401 unauthorized at {target} (check SERVEDECK_API_TOKEN_FILE)",
+                file=sys.stderr,
+            )
+            return 1
+        if response.status_code == 403:
+            print(f"error: 403 forbidden at {target}: {_error_of(response)}", file=sys.stderr)
+            return 1
+        if response.status_code == 404:
             print(f"error: no model {args.key!r} in the registry", file=sys.stderr)
             return 1
-        # journalctl is right here; there is no reason to need a web server to
-        # read a log the operator could read by hand.
-        print("dashboard not running, reading the journal directly", file=sys.stderr)
-        from . import units as _units
-
-        unit = f"{_settings.get().unit_prefix}{args.key}"
-        try:
-            lines = _units.journal_tail(unit, args.lines)
-        except _units.UnitError as exc:
-            print(f"error: {exc}", file=sys.stderr)
+        if response.status_code != 200:
+            print(
+                f"error: dashboard returned HTTP {response.status_code}: {_error_of(response)}",
+                file=sys.stderr,
+            )
             return 1
-        for line in lines:
+        try:
+            payload = response.json()
+        except ValueError:
+            print("error: dashboard returned non-JSON log payload", file=sys.stderr)
+            return 1
+        for line in payload.get("lines") or []:
             print(line)
         return 0
-    for line in payload["lines"]:
+    # journalctl is right here; there is no reason to need a web server to
+    # read a log the operator could read by hand.
+    print("dashboard not running, reading the journal directly", file=sys.stderr)
+    from . import units as _units
+
+    unit = f"{_settings.get().unit_prefix}{args.key}"
+    try:
+        lines = _units.journal_tail(unit, args.lines)
+    except _units.UnitError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    for line in lines:
         print(line)
     return 0
 
@@ -348,13 +399,16 @@ def _drive_via_dashboard(base: str, action: str, key: str, timeout_s: float) -> 
     read_timeout = max(5.0, float(timeout_s)) if timeout_s and timeout_s > 0 else None
     stream_timeout = httpx.Timeout(connect=2.0, read=read_timeout, write=10.0, pool=10.0)
     try:
-        with httpx.Client(timeout=stream_timeout, headers=_auth_headers()) as client:
+        with httpx.Client(timeout=stream_timeout, headers=_auth_headers(base)) as client:
             with client.stream("GET", f"{base}/api/events") as stream:
                 if stream.status_code == 401:
                     print(
                         f"error: 401 unauthorized at {base}/api/events (check SERVEDECK_API_TOKEN_FILE)",
                         file=sys.stderr,
                     )
+                    return 1
+                if stream.status_code == 403:
+                    print(f"error: 403 forbidden at {base}/api/events", file=sys.stderr)
                     return 1
                 if stream.status_code != 200:
                     print(f"error: /api/events answered {stream.status_code}", file=sys.stderr)
@@ -370,6 +424,12 @@ def _drive_via_dashboard(base: str, action: str, key: str, timeout_s: float) -> 
                         file=sys.stderr,
                     )
                     return 1
+                if response.status_code == 403:
+                    print(
+                        f"error: 403 forbidden at {base}{path}: {_error_of(response)}",
+                        file=sys.stderr,
+                    )
+                    return 1
                 if response.status_code != 202:
                     body = _error_of(response)
                     print(f"refused ({response.status_code}): {body}", file=sys.stderr)
@@ -378,6 +438,9 @@ def _drive_via_dashboard(base: str, action: str, key: str, timeout_s: float) -> 
                 return _consume_events(stream, key, action, timeout_s=timeout_s)
     except httpx.TimeoutException:
         print(f"error: timed out after {timeout_s:.0f}s waiting for {action} {key}", file=sys.stderr)
+        return 1
+    except httpx.HTTPError as exc:
+        print(f"error: event stream failed while waiting for {action} {key}: {exc}", file=sys.stderr)
         return 1
 
 
@@ -388,7 +451,11 @@ def _error_of(response: httpx.Response) -> str:
         return response.text.strip() or "(no body)"
     err = payload.get("error") if isinstance(payload, dict) else None
     if isinstance(err, dict):
-        return f"{err.get('reason')}: {err.get('message')}"
+        tag = err.get("reason") or err.get("code") or err.get("type") or "error"
+        msg = err.get("message") or json.dumps(err)
+        return f"{tag}: {msg}"
+    if isinstance(err, str):
+        return err
     return json.dumps(payload)
 
 
@@ -471,11 +538,15 @@ def _drive_directly(action: str, key: str, timeout_s: float) -> int:
 
     try:
         if action == "start":
-            result: Any = control.start(key, timeout_s=timeout_s, on_progress=on_progress)
+            result: Any = control.start(
+                key, timeout_s=timeout_s, on_progress=on_progress, argv_overrides={}
+            )
         elif action == "stop":
-            result = control.stop(key)
+            result = control.stop(key, timeout_s=timeout_s)
         else:
-            result = control.switch(key, timeout_s=timeout_s, on_progress=on_progress)
+            result = control.switch(
+                key, timeout_s=timeout_s, on_progress=on_progress, argv_overrides={}
+            )
     except _units.UnitError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
@@ -523,17 +594,21 @@ def _cmd_adopt(args: argparse.Namespace) -> int:
         return 1
     if up:
         try:
+            target = f"{base}/api/adopt"
             response = httpx.post(
-                f"{base}/api/adopt", headers=_auth_headers(), timeout=_QUICK_TIMEOUT
+                target, headers=_auth_headers(target), timeout=_QUICK_TIMEOUT
             )
         except httpx.HTTPError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1
         if response.status_code == 401:
             print(
-                f"error: 401 unauthorized at {base}/api/adopt (check SERVEDECK_API_TOKEN_FILE)",
+                f"error: 401 unauthorized at {target} (check SERVEDECK_API_TOKEN_FILE)",
                 file=sys.stderr,
             )
+            return 1
+        if response.status_code == 403:
+            print(f"error: 403 forbidden at {target}: {_error_of(response)}", file=sys.stderr)
             return 1
         print(f"adopt: {'accepted' if response.status_code == 202 else _error_of(response)}")
         return 0 if response.status_code == 202 else 1
@@ -577,21 +652,16 @@ _SMOKE_TOOL = {
 def _cmd_smoke(
     args: argparse.Namespace, *, transport: httpx.BaseTransport | None = None
 ) -> int:
-    """Two requests through the gateway: a plain chat and a tool call.
-
-    Through the GATEWAY, on the model's public name — never at the model's own
-    port. That is the whole point: the thing being proved is that the name a
-    client is configured with reaches the weights, which is precisely the
-    failure that produced two 404 outages (REDESIGN §4 R1). Hitting :8004
-    directly would pass in exactly the situation the check exists to catch.
-    """
+    """Probe a model through the gateway on its public name — chat + tool call
+    for generation models, or ``/v1/embeddings`` / ``/rerank`` for pooling models."""
     from . import routes as _routes
 
     base = _base_url(args)
-    models_path = getattr(args, "models_toml", None) or _settings.get().models_path
+    models_path = _resolve_models_toml(args)
     reg = _load_or_report(models_path)
     if reg is None:
         return 1
+    found = None
     if args.key in _routes.MAIN_ALIASES:
         name = args.key
     else:
@@ -600,18 +670,58 @@ def _cmd_smoke(
             print(f"error: no model {args.key!r} in the registry", file=sys.stderr)
             return 1
         name = args.key if args.key != found.model.key else found.model.id
+
+    if found is not None and found.model.is_pooling:
+        is_rerank = (
+            _models._flag_value(found.model.flags, "--convert") == "classify"
+            or _models._flag_value(found.model.flags, "--task") in ("classify", "score")
+            or "rerank" in found.model.key.lower()
+            or "rerank" in found.model.id.lower()
+        )
+        endpoint = f"{base}/rerank" if is_rerank else f"{base}/v1/embeddings"
+        payload = (
+            {"model": name, "query": "hello", "documents": ["hello world", "goodbye"]}
+            if is_rerank
+            else {"model": name, "input": "hello world"}
+        )
+        label = "rerank" if is_rerank else "embeddings"
+        print(f"smoke {name} via {endpoint}")
+        with httpx.Client(transport=transport, timeout=args.timeout, headers=_auth_headers(base)) as client:
+            try:
+                resp = client.post(endpoint, json=payload)
+            except httpx.HTTPError as exc:
+                print(f"  FAIL {label}: {type(exc).__name__}: {exc}", file=sys.stderr)
+                return 1
+            if resp.status_code != 200:
+                print(f"  FAIL {label}: HTTP {resp.status_code} {_error_of(resp)}", file=sys.stderr)
+                return 1
+            try:
+                body = resp.json()
+            except ValueError as exc:
+                print(f"  FAIL {label}: invalid JSON ({exc})", file=sys.stderr)
+                return 1
+            items = (body.get("results") if is_rerank else body.get("data")) if isinstance(body, dict) else None
+            if not isinstance(items, list) or not items:
+                print(f"  FAIL {label}: 200 but response contained no results", file=sys.stderr)
+                return 1
+            print(f"  ok   {label}: returned {len(items)} item(s)")
+            return 0
+
     url = f"{base}/v1/chat/completions"
     failures = 0
+    has_reasoning = found is None or found.model.reasoning is not None
+    plain_max_tokens = 512 if has_reasoning else 64
+    tool_max_tokens = 512 if has_reasoning else 128
 
     print(f"smoke {name} via {url}")
-    with httpx.Client(transport=transport, timeout=args.timeout, headers=_auth_headers()) as client:
+    with httpx.Client(transport=transport, timeout=args.timeout, headers=_auth_headers(base)) as client:
         try:
             plain = client.post(
                 url,
                 json={
                     "model": name,
                     "messages": [{"role": "user", "content": "Reply with exactly: ok"}],
-                    "max_tokens": 32,
+                    "max_tokens": plain_max_tokens,
                     "temperature": 0.0,
                 },
             )
@@ -620,18 +730,34 @@ def _cmd_smoke(
             return 1
         if plain.status_code != 200:
             print(f"  FAIL chat: HTTP {plain.status_code} {_error_of(plain)}", file=sys.stderr)
+            if plain.status_code in (401, 403, 404, 502, 503):
+                return 1
             failures += 1
         else:
-            choices = plain.json().get("choices") or []
-            message = (choices[0] or {}).get("message") or {} if choices else {}
+            try:
+                plain_body = plain.json()
+            except ValueError as exc:
+                print(f"  FAIL chat: 200 but invalid JSON ({exc})", file=sys.stderr)
+                failures += 1
+                plain_body = {}
+            choices = (plain_body.get("choices") or []) if isinstance(plain_body, dict) else []
+            first = choices[0] if choices and isinstance(choices[0], dict) else {}
+            message = first.get("message") if isinstance(first.get("message"), dict) else {}
             content = message.get("content")
-            if not content:
+            reasoning = message.get("reasoning_content") or message.get("reasoning")
+            if not content and not reasoning:
                 print("  FAIL chat: 200 but the message has no content", file=sys.stderr)
                 failures += 1
+            elif content:
+                print(f"  ok   chat: {str(content).strip()[:60]!r}")
             else:
-                print(f"  ok   chat: {content.strip()[:60]!r}")
+                print(f"  ok   chat: (reasoning only) {str(reasoning).strip()[:60]!r}")
             if message.get("reasoning_content"):
                 print("  ok   reasoning_content is present (the mirror is working)")
+
+        if found is not None and found.model.tools is None:
+            print("  skip tools: model has no tool-call parser configured")
+            return 1 if failures else 0
 
         try:
             tooled = client.post(
@@ -641,7 +767,7 @@ def _cmd_smoke(
                     "messages": [{"role": "user", "content": "What is the weather in Pune? Use the tool."}],
                     "tools": [_SMOKE_TOOL],
                     "tool_choice": "auto",
-                    "max_tokens": 128,
+                    "max_tokens": tool_max_tokens,
                     "temperature": 0.0,
                 },
             )
@@ -652,16 +778,20 @@ def _cmd_smoke(
             print(f"  FAIL tools: HTTP {tooled.status_code} {_error_of(tooled)}", file=sys.stderr)
             failures += 1
         else:
-            choices = tooled.json().get("choices") or []
-            message = (choices[0] or {}).get("message") or {} if choices else {}
+            try:
+                tool_body = tooled.json()
+            except ValueError as exc:
+                print(f"  FAIL tools: 200 but invalid JSON ({exc})", file=sys.stderr)
+                failures += 1
+                tool_body = {}
+            choices = (tool_body.get("choices") or []) if isinstance(tool_body, dict) else []
+            first = choices[0] if choices and isinstance(choices[0], dict) else {}
+            message = first.get("message") if isinstance(first.get("message"), dict) else {}
             calls = message.get("tool_calls") or []
-            if calls:
-                print(f"  ok   tools: called {calls[0]['function']['name']}")
+            if isinstance(calls, list) and calls and isinstance(calls[0], dict):
+                fn = calls[0].get("function") if isinstance(calls[0].get("function"), dict) else {}
+                print(f"  ok   tools: called {fn.get('name', '?')}")
             else:
-                # Not a failure: whether a model chooses to call is the model's
-                # business. That the request was ACCEPTED and parsed is what this
-                # proves, and saying otherwise would make the check fail for
-                # reasons the operator cannot act on.
                 print("  warn tools: 200, but the model answered in prose (no tool call)")
     return 1 if failures else 0
 
@@ -676,7 +806,7 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument(
         "--models-toml",
         type=Path,
-        default=default_models_toml(),
+        default=None,
         help="path to models.toml (default: the repo root's, or $SERVEDECK_MODELS)",
     )
     remote = argparse.ArgumentParser(add_help=False)
@@ -754,7 +884,11 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    return args.func(args)
+    try:
+        return args.func(args)
+    except _settings.SettingsError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":
